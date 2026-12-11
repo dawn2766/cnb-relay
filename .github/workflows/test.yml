@@ -22,10 +22,10 @@ jobs:
         run: python -B -m unittest discover -s tests -p 'test_*.py' -v
 
       - name: Compile Python entry points
-        run: python -m py_compile deploy/cnb-register.py deploy/imgsanitize.py deploy/image_budget.py deploy/cnb_accounts.py
+        run: python -m py_compile deploy/cnb-register.py deploy/imgsanitize.py deploy/image_budget.py deploy/cnb_accounts.py deploy/cnb_pool.py
 
       - name: Syntax-check shell scripts
-        run: bash -n deploy/cnb-ai-watchdog.sh install.sh smoke-test.sh
+        run: bash -n deploy/cnb-ai-watchdog.sh deploy/bootstrap-accounts.sh install.sh smoke-test.sh
 
       # A client key and a registration token must never be committed: the
       # registry keeps only a digest, and the secrets live on the relay host.

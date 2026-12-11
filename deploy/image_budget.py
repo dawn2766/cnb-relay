@@ -196,6 +196,7 @@ class _ImagePart:
             text = '[image #%d dropped: %s; ask the user to attach it again if needed]' % (
                 self.ordinal, reason)
         self._saved = dict(self.part)
+        self._saved_json_bytes = self.json_bytes
         self.part.clear()
         self.part.update(type='text', text=text)
         self.removed = True
@@ -215,11 +216,13 @@ class _ImagePart:
         value = self.part.get('image_url')
         url = value.get('url') if isinstance(value, dict) else value
         self.url = url if isinstance(url, str) else ''
-        self.offset = (self.url.index(',') + 1) if self.url.startswith('data:image/') else 0
+        comma = self.url.find(',', 0, 256) if self.url.startswith('data:') else -1
+        header = self.url[:comma].lower() if comma >= 0 else ''
+        self.offset = comma + 1 if header.startswith('data:image/') and header.endswith(';base64') else 0
         self.encoded_bytes = len(self.url) - self.offset if self.offset else 0
         self.raw_bytes = (self.encoded_bytes // 4 * 3 - (len(self.url) - len(self.url.rstrip('=')))
                           if self.offset else 0)
-        self.json_bytes = len(serializer(self.part)) + self.json_url_bytes
+        self.json_bytes = self._saved_json_bytes
 
     def replace(self, data, media_type):
         url = 'data:%s;base64,%s' % (media_type, base64.b64encode(data).decode('ascii'))
@@ -492,7 +495,7 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES):
     # is the hot path, and skipping it is what keeps a fitting image-bearing
     # request byte-exact and codec-free. An image is never touched just for being
     # large: only the body's own size against the gateway cap decides.
-    if not changed and len(body) + padding < ceiling:
+    if not changed and len(body) < ceiling:
         return body, stats
 
     measured, serializer = _measure(doc, images)

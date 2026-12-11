@@ -77,10 +77,11 @@ CONF = {
     'live_ttl': 2.0,
 }
 _REDUCE = 'compact the conversation or reduce/compress large images before retrying'
+_CACHE_MAX = 32
 _live_lock = threading.Lock()
-_live = {'base': None, 'at': 0.0, 'ok': False}
+_live = {}
 _cap_lock = threading.Lock()
-_capability = {'base': None, 'limit': CONF['body_buffer_bytes'], 'retry_at': 0.0}
+_capability = {}
 _repair_gate = threading.Lock()
 _prepare_gate = threading.BoundedSemaphore(2)
 
@@ -246,7 +247,7 @@ def resolve_route(key):
     account_id = snapshot['by_key'].get(digest)
     if account_id:
         return 'account', account_id, doc['accounts'][account_id]
-    if snapshot['pool_digest'] and digest == snapshot['pool_digest']:
+    if snapshot['pool_digest'] and hmac.compare_digest(digest, snapshot['pool_digest']):
         return 'pool', '', _PoolRoute(snapshot['pool'], doc['accounts'])
     return None
 
@@ -480,16 +481,26 @@ def _probe(base):
 
 
 def body_limit(base):
+    now = time.monotonic()
     with _cap_lock:
-        now = time.monotonic()
-        retry_at = _capability['retry_at']
-        if _capability['base'] != base or (retry_at and now >= retry_at):
-            alive, limit = _probe(base)
-            _capability.update(base=base, limit=limit or CONF['body_buffer_bytes'],
-                               retry_at=0.0 if alive else now + CONF['live_ttl'])
-            with _live_lock:
-                _live.update(base=base, at=time.monotonic(), ok=alive)
-        return _capability['limit']
+        entry = _capability.get(base)
+        if entry is not None and not (entry['retry_at'] and now >= entry['retry_at']):
+            return entry['limit']
+    alive, limit = _probe(base)
+    done = time.monotonic()
+    resolved = limit or CONF['body_buffer_bytes']
+    with _cap_lock:
+        if base not in _capability and len(_capability) >= _CACHE_MAX:
+            _capability.pop(next(iter(_capability)))
+        _capability[base] = {
+            'limit': resolved,
+            'retry_at': 0.0 if alive else done + CONF['live_ttl'],
+        }
+    with _live_lock:
+        if base not in _live and len(_live) >= _CACHE_MAX:
+            _live.pop(next(iter(_live)))
+        _live[base] = {'at': done, 'ok': alive}
+    return resolved
 
 
 # A 413 payload can carry any max_body_bytes value, including one that is absurdly
@@ -514,18 +525,27 @@ def remember_limit(base, payload):
         return
     if _valid_limit(limit):
         with _cap_lock:
-            _capability.update(base=base, limit=max(limit, _REMEMBERED_LIMIT_FLOOR),
-                               retry_at=time.monotonic() + _REMEMBERED_LIMIT_TTL)
+            if base not in _capability and len(_capability) >= _CACHE_MAX:
+                _capability.pop(next(iter(_capability)))
+            _capability[base] = {
+                'limit': max(limit, _REMEMBERED_LIMIT_FLOOR),
+                'retry_at': time.monotonic() + _REMEMBERED_LIMIT_TTL,
+            }
 
 
 def upstream_alive(base):
+    now = time.monotonic()
     with _live_lock:
-        now = time.monotonic()
-        if _live['base'] == base and now - _live['at'] < CONF['live_ttl']:
-            return _live['ok']
-        alive, _ = _probe(base)
-        _live.update(base=base, at=time.monotonic(), ok=alive)
-        return alive
+        entry = _live.get(base)
+        if entry is not None and now - entry['at'] < CONF['live_ttl']:
+            return entry['ok']
+    alive, _ = _probe(base)
+    done = time.monotonic()
+    with _live_lock:
+        if base not in _live and len(_live) >= _CACHE_MAX:
+            _live.pop(next(iter(_live)))
+        _live[base] = {'at': done, 'ok': alive}
+    return alive
 
 
 # A body at or below this size is forwarded without any JSON parsing at all, and
@@ -871,6 +891,9 @@ def open_upstream(url, body, headers, method='POST'):
         try:
             conn.request(method, target, body=body, headers=headers)
             raw = conn.getresponse()
+        except TimeoutError:
+            _close_quietly(conn)
+            return None
         except (OSError, HTTPException):
             _close_quietly(conn)
             if is_reused:
@@ -983,7 +1006,12 @@ class Handler(BaseHTTPRequestHandler):
             substituted['x-api-key'] = key
         return substituted
 
+    def _valid_path(self):
+        return self.path.startswith('/') and not self.path.startswith('//')
+
     def do_GET(self):
+        if not self._valid_path():
+            return self._json_error(400, 'invalid request path')
         path = self.path.split('?')[0]
         if path == '/healthz':
             return self._send(200, b'ok', 'text/plain')
@@ -992,6 +1020,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._forward('GET')
 
     def do_HEAD(self):
+        if not self._valid_path():
+            return self._json_error(400, 'invalid request path')
         # Health checkers and load balancers probe with HEAD; answer it instead
         # of letting BaseHTTPRequestHandler return 501 to every one of them.
         if self.path.split('?')[0] == '/healthz':
@@ -999,6 +1029,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._forward('HEAD')
 
     def do_POST(self):
+        if not self._valid_path():
+            return self._json_error(400, 'invalid request path')
         path = self.path.split('?')[0]
         if path == '/pool/state':
             return self._pool_update()
@@ -1308,7 +1340,8 @@ class Handler(BaseHTTPRequestHandler):
             if not transfer and len(body) != length:
                 return self._json_error(400, 'incomplete request body')
             headers = {key: self.headers[key] for key in
-                       ('Authorization', 'Content-Type', 'Accept', 'User-Agent') if self.headers.get(key)}
+                       ('Authorization', 'x-api-key', 'Content-Type', 'Accept', 'User-Agent')
+                       if self.headers.get(key)}
             # Always hand over the whole target list: a pool caller needs each
             # member's own key substituted even when only one member is callable,
             # since no workspace accepts the system key.
@@ -1360,7 +1393,6 @@ class Handler(BaseHTTPRequestHandler):
             note('image budget input_bytes=%d output_bytes=%d images=%d compressed=%d omitted=%d ms=%d'
                  % (input_bytes, len(body), stats['images'], stats['compressed'], stats['removed'],
                     (time.monotonic() - started) * 1000))
-        order = targets or [(None, base)]
         pooled = getattr(targets, 'pooled', False)
         for index, (account_id, target_base) in enumerate(order):
             attempt_headers = headers if account_id is None else self._credential_headers(

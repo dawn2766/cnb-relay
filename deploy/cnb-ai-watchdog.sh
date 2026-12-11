@@ -65,6 +65,8 @@ FAKEDEATH_STOP_WAIT="${FAKEDEATH_STOP_WAIT:-5}"  # sleep between stop and start
 
 mkdir -p "$STATE_DIR" 2>/dev/null || true
 LOCK="$STATE_DIR/watchdog.lock"
+PROBE_CODE="000"
+PROBE_BODY=""
 
 if [ -f "$LOG" ] && [ "$(stat -c%s "$LOG" 2>/dev/null || echo 0)" -gt 5242880 ]; then
   mv -f "$LOG" "$LOG.1" 2>/dev/null || true
@@ -149,9 +151,9 @@ except (OSError, ValueError) as exc:
 for account_id, entry in sorted((doc.get('accounts') or {}).items()):
     if not entry.get('repo') or not entry.get('cnb_token'):
         continue
-    print('\t'.join(str(x or '') for x in (
+    print('|'.join(str(x or '') for x in (
         account_id, entry.get('repo'), entry.get('cnb_token'),
-        entry.get('reg_token'), entry.get('port') or 9001, entry.get('upstream'))))
+        entry.get('reg_token'), entry.get('port') or 9002, entry.get('upstream'))))
 PY
 }
 
@@ -215,8 +217,8 @@ start_workspace() {
   fi
   api_call "$token" POST "$API/$repo/-/workspace/start" '{"branch":"main"}' 60
   log "START: workspace/start http=$API_CODE resp=$(oneline "$API_BODY" 300)"
-  case "$API_BODY" in
-    *'"sn"'*)
+  case "$API_CODE:$API_BODY" in
+    2*:*'"sn"'*)
       printf '%s\n' "$now" > "$LAST_START_FILE"
       return 0
       ;;
@@ -271,8 +273,8 @@ fake_death() {
   sleep "$FAKEDEATH_STOP_WAIT"
   api_call "$token" POST "$API/$repo/-/workspace/start" '{"branch":"main"}' 60
   log "FAKEDEATH: start http=$API_CODE resp=$(oneline "$API_BODY" 300)"
-  case "$API_BODY" in
-    *'"sn"'*)
+  case "$API_CODE:$API_BODY" in
+    2*:*'"sn"'*)
       printf '%s\n' "$now" > "$LAST_START_FILE"
       return 0
       ;;
@@ -308,7 +310,9 @@ mark_ok() {
 
 recover_account() {
   local account_id="$1" repo="$2" token="$3" reg_token="$4" port="$5" upstream="$6"
-  local fails run_sn run_bid info rc deadline previous_sn
+  local fails run_sn run_bid info rc deadline previous_sn registered
+  PROBE_CODE="000"
+  PROBE_BODY=""
   FAIL_FILE="$STATE_DIR/fail_count.$account_id"
   FAIL_TARGET_FILE="$STATE_DIR/failure_target.$account_id"
   LAST_START_FILE="$STATE_DIR/last_start.$account_id"
@@ -368,14 +372,24 @@ recover_account() {
   esac
 
   if [ -n "${run_sn:-}" ]; then
-    register_upstream "$REG_TOKEN" "$run_bid" "$reg_url" "$port" || log "WARN: /ops/register did not report ok"
+    registered=0
+    if register_upstream "$REG_TOKEN" "$run_bid" "$reg_url" "$port"; then
+      registered=1
+    else
+      log "WARN: /ops/register did not report ok"
+    fi
     deadline=$(( $(date +%s) + REGISTER_WAIT ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
       sleep 5
       if probe_url "https://${run_bid}-${port}.cnb.run/health"; then
-        log "RECOVERED: account=$account_id healthy after re-register (business_id=$run_bid, http=$PROBE_CODE)"
-        mark_ok "state=healthy account=$account_id business_id=$run_bid recovery=re-register"
-        return 0
+        if [ "$registered" -eq 0 ] && register_upstream "$REG_TOKEN" "$run_bid" "$reg_url" "$port"; then
+          registered=1
+        fi
+        if [ "$registered" -eq 1 ]; then
+          log "RECOVERED: account=$account_id healthy after re-register (business_id=$run_bid, http=$PROBE_CODE)"
+          mark_ok "state=healthy account=$account_id business_id=$run_bid recovery=re-register"
+          return 0
+        fi
       fi
     done
     log "WARN: account=$account_id still unhealthy ${REGISTER_WAIT}s after re-register (business_id=$run_bid); workspace proxy may be down"
@@ -433,9 +447,9 @@ if [ -z "$lines" ]; then
 fi
 
 failed=0
-while IFS=$'\t' read -r account_id repo token reg_token port upstream; do
+while IFS='|' read -r account_id repo token reg_token port upstream; do
   [ -n "${account_id:-}" ] || continue
-  recover_account "$account_id" "$repo" "$token" "${reg_token:-}" "${port:-9001}" "${upstream:-}" || failed=$((failed + 1))
+  recover_account "$account_id" "$repo" "$token" "${reg_token:-}" "${port:-9002}" "${upstream:-}" || failed=$((failed + 1))
 done <<< "$lines"
 
 exit $([ "$failed" -eq 0 ] && echo 0 || echo 1)

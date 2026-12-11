@@ -207,12 +207,20 @@ account_lines
         }})
         rows = [line for line in output.splitlines() if line.strip()]
         self.assertEqual(len(rows), 1, output)
-        self.assertTrue(rows[0].startswith('watched\t'), output)
+        self.assertTrue(rows[0].startswith('watched|'), output)
 
     def test_row_order_is_the_fields_the_watchdog_consumes(self):
         output = self.account_lines({'version': 1, 'accounts': {'primary': self.entry()}})
-        fields = output.strip().split('\t')
+        fields = output.strip().split('|')
         self.assertEqual(fields, ['primary', 'org/repo', 't' * 32, 'r' * 32, '9001',
+                                  'abc-9001.cnb.run'])
+
+    def test_empty_reg_token_does_not_shift_fields(self):
+        output = self.account_lines({'version': 1, 'accounts': {
+            'primary': self.entry(reg_token=''),
+        }})
+        fields = output.strip().split('|')
+        self.assertEqual(fields, ['primary', 'org/repo', 't' * 32, '', '9001',
                                   'abc-9001.cnb.run'])
 
     def test_unreadable_registry_fails_instead_of_reporting_nothing_to_watch(self):

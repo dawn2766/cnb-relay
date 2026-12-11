@@ -171,7 +171,8 @@ def seed_primary():
 
     with _registry_write_gate:
         def mutate(doc):
-            if any(entry['reg_token'] == token for entry in doc['accounts'].values()):
+            if 'primary' in doc['accounts'] or any(
+                    entry['reg_token'] == token for entry in doc['accounts'].values()):
                 return None
             entry = cnb_accounts.account_doc('primary', key=key, reg_token=token,
                                              port=CONF['default_port'])

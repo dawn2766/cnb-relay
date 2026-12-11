@@ -183,6 +183,14 @@ class SeedPrimaryTests(RegistryMixin):
         self.assertEqual(sorted(stored), ['primary'])
         self.assertEqual(stored['primary']['reg_token'], 'c' * 48)
 
+    def test_seed_primary_never_overwrites_rotated_primary(self):
+        before = json.loads(self.path.read_text(encoding='utf-8'))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.seed_files(tmpdir)
+            reg.seed_primary()
+        after = json.loads(self.path.read_text(encoding='utf-8'))
+        self.assertEqual(after['accounts']['primary'], before['accounts']['primary'])
+
     def test_registration_merges_a_pool_change_committed_during_health_probe(self):
         initial = cnb_accounts.load(str(self.path))
 

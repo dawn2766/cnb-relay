@@ -87,8 +87,8 @@ def reset_relay_state():
     relay._body_buffers = relay._BodyBuffers()
     relay._prepare_gate = threading.BoundedSemaphore(2)
     relay._repair_gate = threading.Lock()
-    relay._capability.update(base=None, limit=relay.CONF['body_buffer_bytes'], retry_at=0.0)
-    relay._live.update(base=None, at=0.0, ok=False)
+    relay._capability.clear()
+    relay._live.clear()
     relay._pool.clear()
     relay._registry.update(stamp=False, doc=None, by_key={})
 
@@ -395,11 +395,11 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
                 body, reservation, 'https://workspace', 4096, {'Content-Type': 'application/json'})
         self.assertEqual(result, (413, b'{"error":{"max_body_bytes":%d}}' % cap))
         self.assertEqual(opening.call_count, 1)
-        self.assertEqual(relay._capability['base'], 'https://workspace')
-        self.assertEqual(relay._capability['limit'], cap)
+        entry = relay._capability['https://workspace']
+        self.assertEqual(entry['limit'], cap)
         # The remembered cap is temporary: body_limit() re-probes once it expires.
-        self.assertGreater(relay._capability['retry_at'], before)
-        self.assertLessEqual(relay._capability['retry_at'],
+        self.assertGreater(entry['retry_at'], before)
+        self.assertLessEqual(entry['retry_at'],
                              relay.time.monotonic() + relay._REMEMBERED_LIMIT_TTL)
         original.close.assert_called_once()
         reservation.release()
@@ -411,18 +411,17 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
             # An absurd cap from a rewritten payload must not pin every later
             # request to 413, so remember_limit() clamps it to the floor.
             relay.remember_limit('https://workspace', b'{"error":{"max_body_bytes":1234}}')
-            self.assertEqual(relay._capability['limit'], relay._REMEMBERED_LIMIT_FLOOR)
-            self.assertEqual(relay._capability['base'], 'https://workspace')
+            self.assertEqual(relay._capability['https://workspace']['limit'], relay._REMEMBERED_LIMIT_FLOOR)
 
             clock[0] += relay._REMEMBERED_LIMIT_TTL + 1
             with mock.patch.object(relay, '_probe', return_value=(True, 32 * MIB)) as probe:
                 self.assertEqual(relay.body_limit('https://workspace'), 32 * MIB)
             self.assertEqual(probe.call_count, 1)
-            self.assertEqual(relay._capability['retry_at'], 0.0)
+            self.assertEqual(relay._capability['https://workspace']['retry_at'], 0.0)
 
             # A larger remembered cap is kept as-is (no clamping downwards).
             relay.remember_limit('https://workspace', b'{"error":{"max_body_bytes":8388608}}')
-            self.assertEqual(relay._capability['limit'], 8 * MIB)
+            self.assertEqual(relay._capability['https://workspace']['limit'], 8 * MIB)
 
     def test_failed_health_probe_uses_short_backoff_then_recovers(self):
         with (mock.patch.object(relay, '_probe', side_effect=[(False, None), (True, 32 * MIB)]) as probe,
@@ -441,8 +440,11 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
             relay.body_limit('https://two')
             self.assertEqual(probe.call_count, 2)
         relay.remember_limit('https://two', b'{"error":{"max_body_bytes":8388608}}')
-        self.assertEqual(relay._capability['limit'], 8 * MIB)
-        self.assertEqual(relay._capability['base'], 'https://two')
+        self.assertEqual(relay._capability['https://two']['limit'], 8 * MIB)
+        # Caching https://two must not evict https://one.
+        with mock.patch.object(relay, '_probe') as probe:
+            self.assertEqual(relay.body_limit('https://one'), 32 * MIB)
+        self.assertEqual(probe.call_count, 0)
 
 
 class BodyBufferTests(RelayStateMixin, unittest.TestCase):
@@ -1354,6 +1356,30 @@ class OpenUpstreamTests(unittest.TestCase):
             self.assertEqual(pool.idle_count(), 1)
             result.close()
             self.assertEqual(pool.idle_count(), 1)
+
+    def test_reused_connection_timeout_does_not_replay_request(self):
+        pool = relay._UpstreamPool()
+        slow = _FakeConnection(failure=TimeoutError('upstream read timed out'))
+        pool.give(self.KEY, slow)
+        with (mock.patch.object(relay, '_pool', pool),
+              mock.patch.object(relay, '_new_connection') as new_connection):
+            result = relay.open_upstream(self.URL, b'{}', {'Content-Type': 'application/json'})
+        self.assertIsNone(result)
+        self.assertEqual(new_connection.call_count, 0)
+        self.assertEqual(len(slow.requests), 1)
+        self.assertEqual(slow.closed, 1)
+
+    def test_invalid_request_path_is_rejected_with_400(self):
+        for bad_path in ('@attacker.example/v1/models', '//attacker.example/v1/models'):
+            with self.subTest(path=bad_path):
+                handler = relay.Handler.__new__(relay.Handler)
+                handler.path = bad_path
+                handler.command = 'GET'
+                handler.headers = {}
+                sent = []
+                handler._send = lambda status, payload, content_type, extra=None: sent.append((status, payload))
+                handler.do_GET()
+                self.assertEqual(sent[0][0], 400)
 
     def test_fresh_connection_failure_returns_none_without_another_retry(self):
         pool = relay._UpstreamPool()
