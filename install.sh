@@ -21,7 +21,7 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 DOMAIN=""
 EMAIL=""
 PORT="9002"
