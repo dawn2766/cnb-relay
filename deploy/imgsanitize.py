@@ -568,8 +568,8 @@ def upstream_alive(base):
 _NO_PARSE_BYTES = (GATEWAY_BODY_BYTES - WIRE_MARGIN_BYTES) // 5
 
 
-def prepare_client_body(body, reservation, limit):
-    """Prepare one completion body: images budgeted, everything else byte-exact.
+def prepare_client_body(body, reservation, limit, anthropic=False):
+    """Prepare one completion/messages body: images budgeted, everything else byte-exact.
 
     Returns ``(body, stats)``. A body provably under the gateway budget is
     forwarded byte-exact,
@@ -592,7 +592,7 @@ def prepare_client_body(body, reservation, limit):
         reservation.for_repair(len(body))
         try:
             doc = json.loads(body)
-            out, stats = reduce_images(doc, body, reservation, limit)
+            out, stats = reduce_images(doc, body, reservation, limit, anthropic=anthropic)
             return out, stats
         except RequestImageLimit:
             raise
@@ -655,6 +655,66 @@ def repair_tool_messages(doc):
         elif msg.get('role') == 'tool':
             changed = True
             index += 1
+        elif (msg.get('role') == 'assistant' and isinstance(msg.get('content'), list)
+              and any(isinstance(b, dict) and b.get('type') == 'tool_use' for b in msg['content'])):
+            use_ids = {b['id'] for b in msg['content']
+                       if isinstance(b, dict) and b.get('type') == 'tool_use'
+                       and isinstance(b.get('id'), str) and b['id']}
+            next_msg = messages[index + 1] if index + 1 < len(messages) else None
+            next_blocks = (next_msg.get('content') if isinstance(next_msg, dict)
+                           and next_msg.get('role') == 'user'
+                           and isinstance(next_msg.get('content'), list) else None)
+            answered = set()
+            valid_user = []
+            if next_blocks is not None:
+                for block in next_blocks:
+                    if isinstance(block, dict) and block.get('type') == 'tool_result':
+                        tid = block.get('tool_use_id')
+                        if isinstance(tid, str) and tid in use_ids and tid not in answered:
+                            valid_user.append(block)
+                            answered.add(tid)
+                        else:
+                            changed = True
+                    else:
+                        valid_user.append(block)
+            seen = set()
+            valid_asst = []
+            for block in msg['content']:
+                if isinstance(block, dict) and block.get('type') == 'tool_use':
+                    tid = block.get('id')
+                    if isinstance(tid, str) and tid in answered and tid not in seen:
+                        valid_asst.append(block)
+                        seen.add(tid)
+                    else:
+                        changed = True
+                else:
+                    valid_asst.append(block)
+            if len(valid_asst) != len(msg['content']):
+                msg = dict(msg)
+                msg['content'] = valid_asst
+                changed = True
+            kept.append(msg)
+            if next_blocks is not None:
+                if len(valid_user) != len(next_blocks):
+                    if valid_user:
+                        u_copy = dict(next_msg)
+                        u_copy['content'] = valid_user
+                        kept.append(u_copy)
+                    changed = True
+                else:
+                    kept.append(next_msg)
+                index += 2
+            else:
+                index += 1
+        elif (msg.get('role') == 'user' and isinstance(msg.get('content'), list)
+              and any(isinstance(b, dict) and b.get('type') == 'tool_result' for b in msg['content'])):
+            remaining = [b for b in msg['content'] if not (isinstance(b, dict) and b.get('type') == 'tool_result')]
+            if remaining:
+                u_copy = dict(msg)
+                u_copy['content'] = remaining
+                kept.append(u_copy)
+            changed = True
+            index += 1
         else:
             kept.append(msg)
             index += 1
@@ -663,7 +723,7 @@ def repair_tool_messages(doc):
     return changed
 
 
-def repaired_body(body, limit, reservation):
+def repaired_body(body, limit, reservation, anthropic=False):
     if not _repair_gate.acquire(blocking=False):
         return body
     try:
@@ -673,7 +733,7 @@ def repaired_body(body, limit, reservation):
             if not isinstance(doc, dict) or not repair_tool_messages(doc):
                 return body
             out = _dump(doc)
-            return out if len(out) <= limit and wire_size(doc, out) < GATEWAY_BODY_BYTES - WIRE_MARGIN_BYTES else body
+            return out if len(out) <= limit and wire_size(doc, out, anthropic=anthropic) < GATEWAY_BODY_BYTES - WIRE_MARGIN_BYTES else body
         except (BodyBufferBusy, BodyBufferLimit, ValueError, UnicodeError, RecursionError):
             return body
     finally:
@@ -687,7 +747,12 @@ def is_parameter_refusal(status, payload):
         doc = json.loads(payload)
     except (ValueError, UnicodeError):
         return False
-    return isinstance(doc, dict) and str(doc.get('code')) == '11133'
+    if not isinstance(doc, dict):
+        return False
+    if str(doc.get('code')) == '11133':
+        return True
+    err = doc.get('error')
+    return isinstance(err, dict) and str(err.get('code')) == '11133'
 
 
 def is_stale_auth(payload):
@@ -1034,11 +1099,9 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split('?')[0]
         if path == '/pool/state':
             return self._pool_update()
-        if path == '/v1/chat/completions':
+        if path in ('/v1/chat/completions', '/v1/messages'):
             return self._post_completions()
-        # Anthropic /v1/messages and /v1/messages/count_tokens are forwarded to
-        # the account's workspace like any other path: the workspace proxy owns
-        # that protocol, and the relay only selects the account.
+        # /v1/messages/count_tokens and other paths are forwarded byte-exact.
         return self._forward('POST')
 
     # -- pool operator interface -------------------------------------------
@@ -1340,13 +1403,14 @@ class Handler(BaseHTTPRequestHandler):
             if not transfer and len(body) != length:
                 return self._json_error(400, 'incomplete request body')
             headers = {key: self.headers[key] for key in
-                       ('Authorization', 'x-api-key', 'Content-Type', 'Accept', 'User-Agent')
+                       ('Authorization', 'x-api-key', 'Content-Type', 'Accept', 'User-Agent',
+                        'anthropic-version', 'anthropic-beta')
                        if self.headers.get(key)}
             # Always hand over the whole target list: a pool caller needs each
             # member's own key substituted even when only one member is callable,
             # since no workspace accepts the system key.
             settled = self._prepare_response(body, reservation, targets[0][1], limit, headers,
-                                             targets=targets)
+                                             targets=targets, anthropic=self._is_anthropic())
             body = None
             reservation.release()
             reservation = None
@@ -1358,7 +1422,7 @@ class Handler(BaseHTTPRequestHandler):
             if reservation is not None:
                 reservation.release()
 
-    def _prepare_response(self, body, reservation, base, limit, headers, targets=None):
+    def _prepare_response(self, body, reservation, base, limit, headers, targets=None, anthropic=False):
         """Prepare one admitted body, then send it to the account(s) it may use.
 
         `base` is the account to use first; `targets` is the whole failover order
@@ -1382,13 +1446,13 @@ class Handler(BaseHTTPRequestHandler):
         input_bytes = len(body)
         started = time.monotonic()
         try:
-            body, stats = prepare_client_body(body, reservation, GATEWAY_BODY_BYTES)
+            body, stats = prepare_client_body(body, reservation, GATEWAY_BODY_BYTES, anthropic=anthropic)
         except BodyBufferBusy:
-            return (503, _dump({'error': {'message': 'relay request buffers or image processor are busy; retry shortly',
-                                          'type': 'relay_busy'}})), base, account_id
+            return (503, self._error_payload({'message': 'relay request buffers or image processor are busy; retry shortly',
+                                              'type': 'relay_busy'})), base, account_id
         except (BodyBufferLimit, RequestImageLimit) as exc:
-            return (413, _dump({'error': {'message': str(exc), 'type': 'invalid_request_error',
-                                          'max_body_bytes': exc.limit}})), base, account_id
+            return (413, self._error_payload({'message': str(exc), 'type': 'invalid_request_error',
+                                              'max_body_bytes': exc.limit})), base, account_id
         if stats and (stats['compressed'] or stats['removed']):
             note('image budget input_bytes=%d output_bytes=%d images=%d compressed=%d omitted=%d ms=%d'
                  % (input_bytes, len(body), stats['images'], stats['compressed'], stats['removed'],
@@ -1399,7 +1463,8 @@ class Handler(BaseHTTPRequestHandler):
                 headers, account_id, pooled)
             if attempt_headers is None:
                 continue
-            outcome = self._send_completion(body, reservation, target_base, limit, attempt_headers)
+            outcome = self._send_completion(body, reservation, target_base, limit, attempt_headers,
+                                            anthropic=anthropic)
             if outcome is None:
                 return None
             if not pooled or not isinstance(outcome, tuple):
@@ -1408,7 +1473,7 @@ class Handler(BaseHTTPRequestHandler):
                 return outcome, target_base, account_id
         return None
 
-    def _send_completion(self, body, reservation, base, limit, headers):
+    def _send_completion(self, body, reservation, base, limit, headers, anthropic=False):
         """One attempt at one account: send, and settle buffered statuses locally.
 
         Returns a response to relay, or a `(status, payload)` tuple for an error
@@ -1433,7 +1498,7 @@ class Handler(BaseHTTPRequestHandler):
             if not repaired and status == 413:
                 remember_limit(base, payload)
             elif not repaired and is_parameter_refusal(status, payload):
-                attempt_body = repaired_body(body, limit, reservation)
+                attempt_body = repaired_body(body, limit, reservation, anthropic=anthropic)
                 if attempt_body != body:
                     note('retry once after verified tool pairing repair input_bytes=%d output_bytes=%d'
                          % (len(body), len(attempt_body)))
@@ -1484,28 +1549,35 @@ class Handler(BaseHTTPRequestHandler):
             resp.close()
             self.close_connection = True
 
+    def _is_anthropic(self):
+        path = getattr(self, 'path', '').split('?')[0]
+        return path in ('/v1/messages', '/v1/messages/count_tokens')
+
+    def _error_payload(self, error):
+        return _dump({'type': 'error', 'error': error} if self._is_anthropic() else {'error': error})
+
     def _json_error(self, status, message, limit=None):
         error = {'message': message, 'type': 'invalid_request_error'}
         if limit is not None:
             error['max_body_bytes'] = limit
-        return self._send(status, _dump({'error': error}), 'application/json')
+        return self._send(status, self._error_payload(error), 'application/json')
 
     def _busy(self):
-        return self._send(503, _dump({'error': {
+        return self._send(503, self._error_payload({
             'message': 'relay request buffers are busy; retry shortly',
-            'type': 'relay_busy'}}), 'application/json', {'Retry-After': '2'})
+            'type': 'relay_busy'}), 'application/json', {'Retry-After': '2'})
 
     def _invalid_key(self):
         # Same shape and wording as the workspace proxy's own refusal, so a client
         # cannot tell which layer rejected an unknown key.
-        return self._send(401, _dump({'error': {
-            'message': 'invalid api key', 'type': 'auth_error'}}), 'application/json',
+        return self._send(401, self._error_payload({
+            'message': 'invalid api key', 'type': 'auth_error'}), 'application/json',
             {'Cache-Control': 'no-store'})
 
     def _unavailable(self, message='upstream workspace unavailable; retry shortly'):
-        return self._send(503, _dump({'error': {
+        return self._send(503, self._error_payload({
             'message': message,
-            'type': 'upstream_unavailable'}}), 'application/json',
+            'type': 'upstream_unavailable'}), 'application/json',
             {'Retry-After': '10', 'Cache-Control': 'no-store'})
 
     def _send(self, status, payload, content_type, headers=None):

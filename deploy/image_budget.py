@@ -132,9 +132,48 @@ def _number_padding(doc):
     return extra
 
 
-def wire_size(doc, serialized):
-    """Serialized bytes plus the node-side number expansion headroom."""
-    return len(serialized) + _number_padding(doc)
+def _anthropic_padding(doc):
+    """Upper bound for Anthropic -> OpenAI JSON expansion in the workspace proxy.
+
+    `tool_use.input` is JSON-stringified into `function.arguments` (quotes and
+    backslashes double), and each tool adds an OpenAI function wrapper.
+    """
+    if not isinstance(doc, dict):
+        return 0
+    extra = 512 if doc.get('system') else 0
+    tools = doc.get('tools')
+    if isinstance(tools, list):
+        extra += len(tools) * 64
+    messages = doc.get('messages')
+    if isinstance(messages, list):
+        for message in messages:
+            if not isinstance(message, dict) or message.get('role') != 'assistant':
+                continue
+            content = message.get('content')
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get('type') == 'tool_use':
+                    extra += 80
+                    if 'input' in block and block['input'] is not None:
+                        extra += len(dump(block['input']))
+    return extra
+
+
+def wire_size(doc, serialized, anthropic=False):
+    """Serialized bytes plus node-side number and protocol conversion headroom."""
+    return len(serialized) + _number_padding(doc) + (_anthropic_padding(doc) if anthropic else 0)
+
+
+def _collect_anthropic_image(part, images):
+    source = part.get('source')
+    if not isinstance(source, dict):
+        return
+    kind = source.get('type')
+    if kind == 'base64' and isinstance(source.get('media_type'), str) and isinstance(source.get('data'), str):
+        images.append(_ImagePart(part, len(images) + 1, source['data'], anthropic=True, inline=True))
+    elif kind == 'url' and isinstance(source.get('url'), str):
+        images.append(_ImagePart(part, len(images) + 1, source['url'], anthropic=True, inline=False))
 
 
 def _image_parts(doc):
@@ -143,39 +182,62 @@ def _image_parts(doc):
         return []
     images = []
     for message in messages:
-        if not isinstance(message, dict) or message.get('role') not in ('user', 'tool'):
+        if not isinstance(message, dict) or message.get('role') not in ('user', 'tool', 'system', 'developer'):
             continue
         content = message.get('content')
         if not isinstance(content, list):
             continue
         for part in content:
-            if not isinstance(part, dict) or part.get('type') != 'image_url':
+            if not isinstance(part, dict):
                 continue
-            value = part.get('image_url')
-            url = value.get('url') if isinstance(value, dict) else value
-            if isinstance(url, str):
-                images.append(_ImagePart(part, len(images) + 1, url))
+            kind = part.get('type')
+            if kind == 'image_url' and message.get('role') in ('user', 'tool'):
+                value = part.get('image_url')
+                url = value.get('url') if isinstance(value, dict) else value
+                if isinstance(url, str):
+                    images.append(_ImagePart(part, len(images) + 1, url))
+            elif kind == 'image':
+                _collect_anthropic_image(part, images)
+            elif kind == 'tool_result' and isinstance(part.get('content'), list):
+                for nested in part['content']:
+                    if isinstance(nested, dict) and nested.get('type') == 'image':
+                        _collect_anthropic_image(nested, images)
     return images
 
 
 class _ImagePart:
-    def __init__(self, part, ordinal, url):
+    def __init__(self, part, ordinal, url, anthropic=False, inline=None):
         self.part = part
         self.ordinal = ordinal
+        self.anthropic = anthropic
         self.removed = False
         self.format = None
         self.size = None
         self.jpeg_scale = None
-        self.url = url
-        comma = url.find(',', 0, 256) if url.startswith('data:') else -1
-        header = url[:comma].lower() if comma >= 0 else ''
-        self.offset = comma + 1 if header.startswith('data:image/') and header.endswith(';base64') else 0
-        self.encoded_bytes = len(url) - self.offset if self.offset else 0
-        self.raw_bytes = self.encoded_bytes // 4 * 3 - (len(url) - len(url.rstrip('='))) if self.offset else 0
         self.json_url_bytes = 0
         self.json_bytes = 0
+        self._set_derived(url, inline)
+
+    def _set_derived(self, url, inline=None):
+        self.url = url
+        if self.anthropic:
+            self.offset = 0
+            self.inline = bool(inline)
+            self.encoded_bytes = len(url) if self.inline else 0
+        else:
+            comma = url.find(',', 0, 256) if url.startswith('data:') else -1
+            header = url[:comma].lower() if comma >= 0 else ''
+            self.offset = comma + 1 if header.startswith('data:image/') and header.endswith(';base64') else 0
+            self.inline = bool(self.offset)
+            self.encoded_bytes = len(url) - self.offset if self.inline else 0
+        self.raw_bytes = self.encoded_bytes // 4 * 3 - (len(url) - len(url.rstrip('='))) if self.inline else 0
 
     def set_url(self, url):
+        if self.anthropic:
+            source = self.part.get('source')
+            if isinstance(source, dict):
+                source['data' if self.inline else 'url'] = url
+            return
         value = self.part.get('image_url')
         if isinstance(value, dict):
             value['url'] = url
@@ -195,12 +257,14 @@ class _ImagePart:
         else:
             text = '[image #%d dropped: %s; ask the user to attach it again if needed]' % (
                 self.ordinal, reason)
-        self._saved = dict(self.part)
+        self._saved = {k: (dict(v) if isinstance(v, dict) else v) for k, v in self.part.items()}
+        self._saved_inline = self.inline
         self._saved_json_bytes = self.json_bytes
         self.part.clear()
         self.part.update(type='text', text=text)
         self.removed = True
         self.url = ''
+        self.inline = False
         self.encoded_bytes = self.raw_bytes = 0
 
     def restore(self, serializer):
@@ -212,30 +276,43 @@ class _ImagePart:
         self.part.update(saved)
         self._saved = None
         self.removed = False
-        # Re-derive the string fields the reduce pass tracks.
-        value = self.part.get('image_url')
-        url = value.get('url') if isinstance(value, dict) else value
-        self.url = url if isinstance(url, str) else ''
-        comma = self.url.find(',', 0, 256) if self.url.startswith('data:') else -1
-        header = self.url[:comma].lower() if comma >= 0 else ''
-        self.offset = comma + 1 if header.startswith('data:image/') and header.endswith(';base64') else 0
-        self.encoded_bytes = len(self.url) - self.offset if self.offset else 0
-        self.raw_bytes = (self.encoded_bytes // 4 * 3 - (len(self.url) - len(self.url.rstrip('=')))
-                          if self.offset else 0)
+        if self.anthropic:
+            source = self.part.get('source')
+            val = source.get('data' if self._saved_inline else 'url') if isinstance(source, dict) else ''
+            self._set_derived(val if isinstance(val, str) else '', self._saved_inline)
+        else:
+            value = self.part.get('image_url')
+            url = value.get('url') if isinstance(value, dict) else value
+            self._set_derived(url if isinstance(url, str) else '')
         self.json_bytes = self._saved_json_bytes
 
     def replace(self, data, media_type):
-        url = 'data:%s;base64,%s' % (media_type, base64.b64encode(data).decode('ascii'))
+        b64 = base64.b64encode(data).decode('ascii')
+        if self.anthropic:
+            source = self.part['source']
+            old_mt = source.get('media_type', '')
+            source['media_type'] = media_type
+            source['data'] = b64
+            self.url = b64
+            self.offset = 0
+            self.inline = True
+            self.encoded_bytes = len(b64)
+            self.raw_bytes = len(data)
+            self.json_bytes += (len(b64) - self.json_url_bytes) + (len(media_type) - len(old_mt))
+            self.json_url_bytes = len(b64)
+            return
+        url = 'data:%s;base64,%s' % (media_type, b64)
         self.set_url(url)  # Preserve detail and other image_url fields.
         self.url = url
         self.offset = url.index(',') + 1
+        self.inline = True
         self.encoded_bytes = len(url) - self.offset
         self.raw_bytes = len(data)
         self.json_bytes += len(url) - self.json_url_bytes
         self.json_url_bytes = len(url)
 
     def dimensions(self):
-        if not self.offset:
+        if not self.inline:
             return None
         # Header-only, bounded probe; never decode the whole picture on the
         # normal path. Some formats with very long metadata need the cold path.
@@ -419,7 +496,7 @@ def _select_images(images, measured, ceiling):
     simply cannot be ranked by bytes-per-pixel, so it is planned after the images
     that can be ranked.
     """
-    inline = [image for image in images if not image.removed and image.offset]
+    inline = [image for image in images if not image.removed and image.inline]
     optional = [image for image in inline if image.raw_bytes > MIN_IMAGE_BYTES]
     optional.sort(key=lambda image: (image.size is None,
                                      -image.raw_bytes / max(1, image.size[0] * image.size[1])
@@ -444,7 +521,7 @@ def _select_images(images, measured, ceiling):
     return jobs
 
 
-def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES):
+def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, anthropic=False):
     """Select once, encode selected images once, serialize the final body once.
 
     Only called for a body that has to change something. A body that fits and
@@ -459,10 +536,9 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES):
     weighs, and re-encoding it would cost latency, discard the client's encoding
     and change the prompt prefix the model already saw.
     """
-    # Walk the document once for the node-side number headroom. It only changes
-    # when the document's numbers change, and images are replaced as strings, so
-    # this figure stays valid for the whole reduce pass.
-    padding = _number_padding(doc)
+    # Walk the document once for node-side number and protocol conversion headroom.
+    # Images are replaced as strings, so this figure stays valid for the whole pass.
+    padding = _number_padding(doc) + (_anthropic_padding(doc) if anthropic else 0)
     ceiling = min(limit, GATEWAY_BODY_BYTES) - WIRE_MARGIN_BYTES - padding
     images = _image_parts(doc)
     stats = {'images': len(images), 'removed': 0, 'compressed': 0}
@@ -506,7 +582,7 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES):
         if not image.removed and omit(image):
             retained -= 1
 
-    inline = [image for image in images if not image.removed and image.offset]
+    inline = [image for image in images if not image.removed and image.inline]
     # No codec can help when non-image fields alone exceed the ceiling.
     available = ceiling - 1 - (measured - sum(image.json_url_bytes for image in inline))
     if available <= 0:
@@ -561,7 +637,7 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES):
         # Remote (non-data-URL) images cannot be downloaded, resized or dropped by
         # the relay, so name the real obstacle rather than telling the client to
         # "reduce/compress images" that were never compressible here.
-        remote = any(not image.removed and not image.offset for image in images)
+        remote = any(not image.removed and not image.inline for image in images)
         if remote:
             raise RequestImageLimit(
                 'request remains too large; remote URL images cannot be resized by the relay. '

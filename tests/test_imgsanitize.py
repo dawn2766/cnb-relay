@@ -1415,5 +1415,139 @@ class OpenUpstreamTests(unittest.TestCase):
                          (('http', '127.0.0.1', 9001),))
 
 
+class AnthropicParityTests(RelayStateMixin, unittest.TestCase):
+    def test_anthropic_image_blocks_in_user_and_tool_result_are_compressed(self):
+        url, _ = _big_jpeg_url()
+        b64 = url.split(',', 1)[1]
+        doc = {
+            'model': 'claude-x',
+            'max_tokens': 1024,
+            'messages': [
+                {'role': 'user', 'content': [
+                    {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/jpeg', 'data': b64}},
+                    {'type': 'tool_result', 'tool_use_id': 't1', 'content': [
+                        {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/jpeg', 'data': b64}},
+                    ]},
+                ]},
+            ],
+        }
+        body = image_budget.dump(doc)
+        self.assertGreater(len(body), 300 * 1024)
+        reservation = relay._body_buffers.reserve(len(body))
+        try:
+            with (mock.patch.object(image_budget, 'GATEWAY_BODY_BYTES', 250 * 1024),
+                  mock.patch.object(relay, '_NO_PARSE_BYTES', 20 * 1024)):
+                sent, stats = relay.prepare_client_body(body, reservation, 250 * 1024, anthropic=True)
+        finally:
+            reservation.release()
+        self.assertEqual(stats['images'], 2)
+        self.assertGreaterEqual(stats['compressed'], 1)
+        self.assertLess(len(sent), 250 * 1024)
+        out = json.loads(sent)
+        img0 = out['messages'][0]['content'][0]
+        self.assertEqual(img0['type'], 'image')
+        self.assertEqual(img0['source']['type'], 'base64')
+        self.assertEqual(img0['source']['media_type'], 'image/jpeg')
+        self.assertLess(len(img0['source']['data']), len(b64))
+
+    def test_anthropic_remote_image_over_ceiling_reports_remote_error(self):
+        doc = {
+            'model': 'claude-x',
+            'messages': [{'role': 'user', 'content': [
+                {'type': 'text', 'text': 'x' * 9000},
+                {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.invalid/a.png'}},
+            ]}],
+        }
+        body = image_budget.dump(doc)
+        reservation = relay._body_buffers.reserve(1)
+        try:
+            with self.assertRaises(image_budget.RequestImageLimit) as ctx:
+                image_budget.reduce_images(doc, body, reservation, 8192, anthropic=True)
+            self.assertIn('remote URL images', str(ctx.exception))
+        finally:
+            reservation.release()
+
+    def test_anthropic_11133_envelope_triggers_tool_use_repair_and_single_retry(self):
+        self.assertTrue(relay.is_parameter_refusal(
+            400, b'{"type":"error","error":{"type":"invalid_request_error","message":"bad","code":11133}}'))
+        doc = {
+            'model': 'claude-x',
+            'messages': [
+                {'role': 'assistant', 'content': [
+                    {'type': 'text', 'text': 'checking'},
+                    {'type': 'tool_use', 'id': 'u1', 'name': 'ok', 'input': {}},
+                    {'type': 'tool_use', 'id': 'u2', 'name': 'orphan', 'input': {}},
+                ]},
+                {'role': 'user', 'content': [
+                    {'type': 'tool_result', 'tool_use_id': 'u1', 'content': 'done'},
+                    {'type': 'tool_result', 'tool_use_id': 'u_stray', 'content': 'stray'},
+                ]},
+                {'role': 'user', 'content': [
+                    {'type': 'tool_result', 'tool_use_id': 'u_lone', 'content': 'lone'},
+                    {'type': 'text', 'text': 'next'},
+                ]},
+            ],
+        }
+        body = relay._dump(doc)
+        original = response(400, b'{"type":"error","error":{"type":"invalid_request_error","message":"bad","code":11133}}')
+        repaired = response(200)
+        reservation = relay._body_buffers.reserve(len(body))
+        handler = prepared_handler()
+        handler.path = '/v1/messages'
+        with (mock.patch.dict(relay.CONF, {'body_buffer_bytes': len(body) * 4}),
+              mock.patch.object(relay, 'open_upstream', side_effect=[original, repaired]) as opening):
+            result, _, _ = handler._prepare_response(
+                body, reservation, 'https://workspace', len(body) * 4,
+                {'Content-Type': 'application/json', 'anthropic-version': '2023-06-01'}, anthropic=True)
+        reservation.release()
+        self.assertIs(result, repaired)
+        self.assertEqual(opening.call_count, 2)
+        fixed = json.loads(opening.call_args_list[1].args[1])
+        self.assertEqual([b.get('id') for b in fixed['messages'][0]['content'] if b.get('type') == 'tool_use'], ['u1'])
+        self.assertEqual([b.get('tool_use_id') for b in fixed['messages'][1]['content']], ['u1'])
+        self.assertEqual(fixed['messages'][2]['content'], [{'type': 'text', 'text': 'next'}])
+
+    def test_anthropic_messages_forwards_headers_and_wraps_relay_errors(self):
+        body = b'{"model":"claude-x","messages":[{"role":"user","content":"hi"}]}'
+        captured = {}
+
+        def capture(url, payload, headers, method='POST'):
+            captured.update(url=url, payload=payload, headers=headers)
+            return response(200, b'{"type":"message"}')
+
+        handler = relay.Handler.__new__(relay.Handler)
+        handler.path = '/v1/messages'
+        handler.command = 'POST'
+        handler.headers = {
+            'x-api-key': TEST_KEY,
+            'Content-Type': 'application/json',
+            'Content-Length': str(len(body)),
+            'anthropic-version': '2023-06-01',
+            'anthropic-beta': 'interleaved-thinking-2025-05-14',
+        }
+        handler.rfile = mock.Mock(read=mock.Mock(return_value=body))
+        handler._send = mock.Mock()
+        with (registry_upstream('https://workspace'),
+              mock.patch.object(relay, 'body_limit', return_value=4096),
+              mock.patch.object(relay, 'open_upstream', side_effect=capture),
+              mock.patch.object(relay.Handler, '_handle_response', return_value=None)):
+            handler.do_POST()
+        self.assertEqual(captured['headers']['anthropic-version'], '2023-06-01')
+        self.assertEqual(captured['headers']['anthropic-beta'], 'interleaved-thinking-2025-05-14')
+
+        bad = relay.Handler.__new__(relay.Handler)
+        bad.path = '/v1/messages'
+        bad.command = 'POST'
+        bad.headers = {'x-api-key': 'wrong', 'Content-Length': '2'}
+        bad._send = mock.Mock()
+        with registry_upstream('https://workspace'):
+            bad.do_POST()
+        status, payload = bad._send.call_args.args[:2]
+        self.assertEqual(status, 401)
+        err = json.loads(payload)
+        self.assertEqual(err['type'], 'error')
+        self.assertEqual(err['error']['type'], 'auth_error')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
