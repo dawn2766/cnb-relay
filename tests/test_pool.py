@@ -20,7 +20,6 @@ import os
 import re
 import shutil
 import subprocess
-import subprocess
 import sys
 import tempfile
 import time
@@ -197,7 +196,14 @@ class QuotaDetectionTests(unittest.TestCase):
                 (413, REFUSED_413),        # body too large
                 (400, b'{"msg":"insufficient tool output"}'),
                 (429, b'{"msg":"rate limited"}'),
+                (401, b'{"msg":"insufficient credits"}'),
+                (413, b'{"msg":"quota exceeded"}'),
+                (429, b'{"msg":"request quota exceeded"}'),
                 (400, b'{"msg":"model not available"}'),
+                (403, b'{"errmsg":"[MODEL_NOT_IN_LIST]Model insufficient credits is not in the list"}'),
+                (400, b'{"error":{"code":"MODEL_NOT_AVAILABLE_FOR_SCENE","message":"insufficient credits"}}'),
+                (400, b'{"example":{"code":402},"msg":"invalid request"}'),
+                (400, b'{"code":11133,"msg":"out of credits"}'),
                 (500, b'{"msg":"insufficient credits"}'),  # a 5xx is the platform
                 (400, b''),
         ):
@@ -484,6 +490,23 @@ class PoolRoutingTests(PoolStateMixin):
         self.assertEqual(contacted, [HOST_A, HOST_B])
         # The switch is remembered, so later requests start on the new account.
         self.assertEqual(self.active(), 'beta')
+
+    def test_a_late_quota_refusal_cannot_override_a_new_manual_choice(self):
+        self.write()
+        handler = self.handler(SYSTEM_KEY)
+        targets = handler._require_route()[1]
+        relay.remember_active('gamma')
+        self.assertTrue(handler._quota_switch('alpha', (402, b'{}'), targets, 0))
+        self.assertEqual(self.active(), 'gamma')
+        self.assertEqual(relay.active_account(targets.chain), 'gamma')
+
+    def test_model_denial_never_changes_pool_or_replays_request(self):
+        self.write()
+        rejection = b'{"error":{"code":"MODEL_NOT_AVAILABLE_FOR_SCENE","param":"model"}}'
+        handler = self.handler(SYSTEM_KEY)
+        self.assertEqual(self.attempt(handler, {HOST_A: [buffered(400, rejection)]}), [HOST_A])
+        self.assertEqual(handler._send.call_args.args[:2], (400, rejection))
+        self.assertEqual(self.active(), '')
 
     def test_the_new_account_is_used_from_then_on(self):
         self.write()

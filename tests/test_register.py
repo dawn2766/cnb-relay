@@ -118,6 +118,43 @@ class RegisterTests(RegistryMixin):
         self.assertEqual(entry['reg_token'], TOKEN_TWO)
         self.assertEqual(entry['key_sha256'], cnb_accounts.key_digest(KEY_TWO))
 
+    def test_probing_a_candidate_cannot_redirect_a_reassigned_token(self):
+        def move_token(host):
+            document = registry_doc(upstream_two='second-9001.cnb.run')
+            document['accounts']['primary']['reg_token'] = TOKEN_TWO
+            document['accounts']['second']['reg_token'] = TOKEN_ONE
+            cnb_accounts.dump(self.path, document)
+            return True
+
+        with patch.object(reg, 'candidate_healthy', side_effect=move_token):
+            status, result = reg.register(TOKEN_ONE, 'first', 9001)
+        self.assertEqual(status, 403)
+        self.assertFalse(result['ok'])
+        self.assertEqual(self.stored('second')['upstream'], 'second-9001.cnb.run')
+        self.assertEqual(self.stored('primary')['upstream'], '')
+
+    def test_slow_probe_never_rolls_back_a_concurrent_cutover(self):
+        def cutover(host):
+            cnb_accounts.dump(self.path, registry_doc(upstream_one='new-9001.cnb.run'))
+            return True
+
+        with patch.object(reg, 'candidate_healthy', side_effect=cutover):
+            status, result = reg.register(TOKEN_ONE, 'old', 9001)
+        self.assertEqual(status, 409)
+        self.assertFalse(result['ok'])
+        self.assertEqual(self.stored('primary')['upstream'], 'new-9001.cnb.run')
+
+    def test_concurrent_registration_of_the_same_target_is_idempotent(self):
+        def redundant_registration(host):
+            cnb_accounts.dump(self.path, registry_doc(upstream_one=host))
+            return True
+
+        with patch.object(reg, 'candidate_healthy', side_effect=redundant_registration):
+            status, result = reg.register(TOKEN_ONE, 'new', 9001)
+        self.assertEqual(status, 200)
+        self.assertFalse(result['switched'])
+        self.assertEqual(result['upstream'], 'new-9001.cnb.run')
+
 
 class CandidateHealthTests(unittest.TestCase):
     def check(self, status, body):
@@ -134,6 +171,7 @@ class CandidateHealthTests(unittest.TestCase):
         self.assertFalse(self.check(200, b'HTML status ok'))
         self.assertFalse(self.check(200, b'[]'))
         self.assertFalse(self.check(200, b'{"status":"down"}'))
+        self.assertFalse(self.check(200, b'[' * 1500 + b']' * 1500))
 
     def test_malformed_http_response_is_a_failed_candidate(self):
         with patch.object(reg._health_opener, 'open',
@@ -190,6 +228,15 @@ class SeedPrimaryTests(RegistryMixin):
             reg.seed_primary()
         after = json.loads(self.path.read_text(encoding='utf-8'))
         self.assertEqual(after['accounts']['primary'], before['accounts']['primary'])
+
+    def test_seed_primary_ignores_a_renamed_account_with_a_rotated_token(self):
+        document = registry_doc()
+        del document['accounts']['primary']
+        cnb_accounts.dump(self.path, document)
+        self.seed_files(self.tmp.name)
+        Path(reg.CONF['seed_key_file']).write_text(KEY_TWO, encoding='utf-8')
+        reg.seed_primary()
+        self.assertEqual(cnb_accounts.load(self.path), document)
 
     def test_registration_merges_a_pool_change_committed_during_health_probe(self):
         initial = cnb_accounts.load(str(self.path))
@@ -270,6 +317,20 @@ class RegisterHTTPTests(RegistryMixin):
             status, payload = self.request('GET', '/anything')
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(payload)['error'], 'not found')
+
+    def test_invalid_json_nesting_returns_an_http_error(self):
+        status, payload = self.request('POST', '/register', body='[' * 1500 + ']' * 1500)
+        self.assertEqual(status, 400)
+        self.assertFalse(json.loads(payload)['ok'])
+
+    def test_short_body_that_happens_to_be_valid_json_is_never_registered(self):
+        with patch.object(reg, 'register') as register, \
+                socket.create_connection(self.server.server_address, timeout=2) as client:
+            client.sendall(b'POST /register HTTP/1.0\r\nX-Reg-Token: ' + TOKEN_ONE.encode()
+                           + b'\r\nContent-Length: 100\r\n\r\n{"uri":"https://one-9001.cnb.run"}')
+            client.shutdown(socket.SHUT_WR)
+            self.assertIn(b' 400 ', client.recv(4096))
+            register.assert_not_called()
 
     def test_healthz_and_root_keep_the_authenticated_status_shape(self):
         for path in ('/healthz', '/'):

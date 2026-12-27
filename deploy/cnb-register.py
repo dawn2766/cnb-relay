@@ -83,7 +83,7 @@ def candidate_healthy(host):
                 return False
             doc = json.loads(body)
             return isinstance(doc, dict) and doc.get('status') == 'ok'
-    except (OSError, ValueError, urllib.error.URLError, HTTPException):
+    except (OSError, ValueError, RecursionError, urllib.error.URLError, HTTPException):
         return False
 
 
@@ -106,37 +106,39 @@ def register(token, business_id, port):
         return 503, {'ok': False, 'error': 'candidate health check failed',
                      'account': account_id, 'upstream': upstream}
 
+    initial = doc['accounts'][account_id]
+    conflict = None
     try:
         with _registry_write_gate:
             def mutate(current):
-                # Re-resolve while locked: token/account ownership may have changed
-                # during the health probe, and the latest pool/accounts must survive.
+                nonlocal conflict
+                # A token can be moved to a different account during the probe.
+                # It must never redirect the new owner's traffic to our candidate.
                 owner = cnb_accounts.account_for_token(current, token)
-                if owner is None:
+                if owner != account_id:
+                    conflict = 403, {'ok': False, 'error': 'bad token'}
                     return None
                 entry = current['accounts'][owner]
                 if entry['upstream'] == upstream and entry['port'] == port:
                     return None
+                # Slow probes must not undo a concurrent cutover. Unrelated
+                # changes (including pool priority) still merge normally.
+                if (entry['upstream'], entry['port']) != (initial['upstream'], initial['port']):
+                    conflict = 409, {'ok': False, 'error': 'upstream changed during probe'}
+                    return None
                 return cnb_accounts.add_account(
                     current, owner, dict(entry, upstream=upstream, port=port))
 
-            changed = cnb_accounts.update_registry(CONF['accounts'], mutate)
+            changed = cnb_accounts.update_registry(CONF['accounts'], mutate, missing_empty=False)
     except (OSError, cnb_accounts.RegistryError) as exc:
         # Lock/permission/validation failures are deployment faults, not bad
         # client input. Keep the previous registry intact and let the caller retry.
         print('register: registry write failed: %s' % exc, file=sys.stderr)
         return 503, {'ok': False, 'error': 'account registry write failed'}
-    # Re-read for a consistent response, but never write the earlier snapshot.
-    current = read_registry()
-    if current is None:
-        return 503, {'ok': False, 'error': 'account registry is unusable'}
-    account_id = cnb_accounts.account_for_token(current, token)
-    if account_id is None:
-        return 403, {'ok': False, 'error': 'bad token'}
-    entry = current['accounts'][account_id]
-    switched = changed is not None and entry['upstream'] == upstream and entry['port'] == port
-    return 200, {'ok': True, 'switched': switched, 'account': account_id,
-                 'upstream': entry['upstream']}
+    if conflict:
+        return conflict
+    return 200, {'ok': True, 'switched': changed is not None, 'account': account_id,
+                 'upstream': upstream}
 
 
 def seed_primary():
@@ -171,8 +173,11 @@ def seed_primary():
 
     with _registry_write_gate:
         def mutate(doc):
-            if 'primary' in doc['accounts'] or any(
-                    entry['reg_token'] == token for entry in doc['accounts'].values()):
+            # A renamed primary can still own the legacy key after rotating
+            # its token. Re-adopting it would fail uniqueness validation and
+            # prevent registration for all the other accounts on startup.
+            if ('primary' in doc['accounts'] or cnb_accounts.account_for_key(doc, key)
+                    or cnb_accounts.account_for_token(doc, token)):
                 return None
             entry = cnb_accounts.account_doc('primary', key=key, reg_token=token,
                                              port=CONF['default_port'])
@@ -230,11 +235,14 @@ class H(BaseHTTPRequestHandler):
         if length <= 0 or length > 4096:
             return self.reply(400, {'ok': False, 'error': 'bad length'})
         try:
-            doc = json.loads(self.rfile.read(length))
+            body = self.rfile.read(length)
+            if len(body) != length:
+                return self.reply(400, {'ok': False, 'error': 'short request body'})
+            doc = json.loads(body)
             uri = doc.get('uri', '') if isinstance(doc, dict) else ''
         except socket.timeout:
             return self.reply(408, {'ok': False, 'error': 'request body timeout'})
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return self.reply(400, {'ok': False, 'error': 'bad json'})
         match = URI_RE.fullmatch(uri) if isinstance(uri, str) else None
         if not match:

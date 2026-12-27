@@ -9,7 +9,6 @@ import binascii
 import io
 import json
 import math
-import re
 from PIL import Image, ImageOps, PngImagePlugin
 
 try:
@@ -84,13 +83,6 @@ def dump(doc):
     return _stdlib_dump(doc)
 
 
-# JSON escapes exactly these characters inside a string (json.encoder.ESCAPE).
-# A string nothing here matches is emitted verbatim, so its JSON length is its
-# character count -- which is what every base64 data URL is, and those are the
-# only large strings this module ever measures.
-_JSON_ESCAPE = re.compile(r'["\\\x00-\x1f]')
-
-
 def _string_bytes(value, serializer):
     """Encoded length of one JSON string, without encoding it when that is exact.
 
@@ -99,7 +91,7 @@ def _string_bytes(value, serializer):
     for an 8.6 MiB body). A data URL is printable ASCII with no quote, backslash
     or control character, so its serialized length is exactly its length.
     """
-    if value.isascii() and _JSON_ESCAPE.search(value) is None:
+    if value.isascii() and value.isprintable() and '"' not in value and '\\' not in value:
         return len(value)
     if _native_json is not None and serializer is _native_json.dumps:
         return len(serializer(value)) - 2
@@ -135,8 +127,8 @@ def _number_padding(doc):
 def _anthropic_padding(doc):
     """Upper bound for Anthropic -> OpenAI JSON expansion in the workspace proxy.
 
-    `tool_use.input` is JSON-stringified into `function.arguments` (quotes and
-    backslashes double), and each tool adds an OpenAI function wrapper.
+    Tool arguments and structured tool results become JSON strings. Only the
+    quotes and backslashes in their serialized JSON need another escape byte.
     """
     if not isinstance(doc, dict):
         return 0
@@ -147,16 +139,24 @@ def _anthropic_padding(doc):
     messages = doc.get('messages')
     if isinstance(messages, list):
         for message in messages:
-            if not isinstance(message, dict) or message.get('role') != 'assistant':
+            if not isinstance(message, dict):
                 continue
             content = message.get('content')
             if not isinstance(content, list):
                 continue
             for block in content:
-                if isinstance(block, dict) and block.get('type') == 'tool_use':
+                if not isinstance(block, dict):
+                    continue
+                if message.get('role') == 'assistant' and block.get('type') == 'tool_use':
                     extra += 80
-                    if 'input' in block and block['input'] is not None:
-                        extra += len(dump(block['input']))
+                    value = block.get('input')
+                elif block.get('type') == 'tool_result' and isinstance(block.get('content'), dict):
+                    value = block['content']
+                else:
+                    continue
+                if value is not None:
+                    encoded = dump(value)
+                    extra += encoded.count(b'"') + encoded.count(b'\\')
     return extra
 
 
@@ -230,7 +230,9 @@ class _ImagePart:
             self.offset = comma + 1 if header.startswith('data:image/') and header.endswith(';base64') else 0
             self.inline = bool(self.offset)
             self.encoded_bytes = len(url) - self.offset if self.inline else 0
-        self.raw_bytes = self.encoded_bytes // 4 * 3 - (len(url) - len(url.rstrip('='))) if self.inline else 0
+        # rstrip('=') would copy the whole padded data URL just to count 1–2 bytes.
+        padding = url.endswith('=') + url.endswith('==')
+        self.raw_bytes = self.encoded_bytes // 4 * 3 - padding if self.inline else 0
 
     def set_url(self, url):
         if self.anthropic:
@@ -244,7 +246,7 @@ class _ImagePart:
         else:
             self.part['image_url'] = url
 
-    def omit(self, reason='budget'):
+    def omit(self, serializer, reason='budget'):
         """Replace the image with a placeholder text part.
 
         `budget` means the image was dropped to fit the gateway budget; other
@@ -257,34 +259,20 @@ class _ImagePart:
         else:
             text = '[image #%d dropped: %s; ask the user to attach it again if needed]' % (
                 self.ordinal, reason)
-        self._saved = {k: (dict(v) if isinstance(v, dict) else v) for k, v in self.part.items()}
-        self._saved_inline = self.inline
-        self._saved_json_bytes = self.json_bytes
+        placeholder = {'type': 'text', 'text': text}
+        size = len(serializer(placeholder))
+        if size >= self.json_bytes:
+            return False
+        # Measuring first avoids retaining a backup of every omitted data URL
+        # during subsequent image decodes and final JSON serialization.
         self.part.clear()
-        self.part.update(type='text', text=text)
+        self.part.update(placeholder)
+        self.json_bytes = size
         self.removed = True
         self.url = ''
         self.inline = False
         self.encoded_bytes = self.raw_bytes = 0
-
-    def restore(self, serializer):
-        """Undo an omit that would not have shrunk the body; restore the measure."""
-        saved = getattr(self, '_saved', None)
-        if saved is None:
-            return
-        self.part.clear()
-        self.part.update(saved)
-        self._saved = None
-        self.removed = False
-        if self.anthropic:
-            source = self.part.get('source')
-            val = source.get('data' if self._saved_inline else 'url') if isinstance(source, dict) else ''
-            self._set_derived(val if isinstance(val, str) else '', self._saved_inline)
-        else:
-            value = self.part.get('image_url')
-            url = value.get('url') if isinstance(value, dict) else value
-            self._set_derived(url if isinstance(url, str) else '')
-        self.json_bytes = self._saved_json_bytes
+        return True
 
     def replace(self, data, media_type):
         b64 = base64.b64encode(data).decode('ascii')
@@ -398,14 +386,30 @@ def _output_plan(image, target_bytes, size, alpha=False, quantization=None):
     return (max(1, int(width * scale)), max(1, int(height * scale))), quality
 
 
+def _decoded_image(image):
+    """Decode large data URLs without whole-image str and ASCII byte copies."""
+    # Align to base64 quartets and reject padding before the final quartet.
+    step = 256 * 1024
+    stream = io.BytesIO()
+    for start in range(image.offset, len(image.url), step):
+        chunk = image.url[start:start + step]
+        if start + step < len(image.url) and '=' in chunk:
+            raise ValueError('unexpected padding inside base64 data')
+        stream.write(base64.b64decode(chunk, validate=True))
+    stream.seek(0)
+    return stream
+
+
 def _encode_image(image, target_bytes, reservation):
     """Decode at most once, resize at most once, encode exactly once."""
-    if reservation.capacity < 8 * MIB:
+    # Reserve the decoded file (including BytesIO growth) before loading pixels.
+    file_bytes = image.raw_bytes + image.raw_bytes // 8
+    initial = max(8 * MIB, file_bytes + 2 * MIB)
+    if reservation.capacity < initial:
         return None
-    reservation.grow(8 * MIB)
+    reservation.grow(initial)
     try:
-        data = base64.b64decode(image.url[image.offset:], validate=True)
-        with Image.open(io.BytesIO(data)) as source:
+        with _decoded_image(image) as data, Image.open(data) as source:
             original_size = source.size
             pixels = original_size[0] * original_size[1]
             if pixels > MAX_SOURCE_PIXELS or min(original_size) <= 0:
@@ -421,7 +425,7 @@ def _encode_image(image, target_bytes, reservation):
                 source.draft('RGB', geometry)
             # draft only changes the decoder plan. Admit actual decode/output
             # surfaces before any pixel load, preserving the source bomb guard.
-            scratch = max(source.size[0] * source.size[1], geometry[0] * geometry[1]) * 16 + 16 * MIB
+            scratch = max(source.size[0] * source.size[1], geometry[0] * geometry[1]) * 16 + 16 * MIB + file_bytes
             if scratch > reservation.capacity:
                 return None
             reservation.grow(scratch)
@@ -457,7 +461,7 @@ def _encode_image(image, target_bytes, reservation):
         # The byte target stays soft, like DSH. Final exact body accounting
         # handles an estimate miss without a second encode attempt.
         return encoded, 'image/webp' if alpha else 'image/jpeg'
-    except (binascii.Error, ValueError, OSError, Image.DecompressionBombError):
+    except (binascii.Error, ValueError, OSError, KeyError, SyntaxError, EOFError, Image.DecompressionBombError):
         return None
 
 
@@ -524,17 +528,8 @@ def _select_images(images, measured, ceiling):
 def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, anthropic=False):
     """Select once, encode selected images once, serialize the final body once.
 
-    Only called for a body that has to change something. A body that fits and
-    needs no rewrite is returned by `prepare_client_body` before this runs, so
-    the expensive parts here (measuring, geometry probes, codec passes) all
-    serve a real size problem.
-
-    The rule this function encodes: an image is touched only when the *body* is
-    over the ceiling, or when it breaks a hard provider guard (count, total
-    inline bulk, source pixel ceiling). An image that happens to be large is not
-    a reason on its own -- a request that fits is admissible whatever one part
-    weighs, and re-encoding it would cost latency, discard the client's encoding
-    and change the prompt prefix the model already saw.
+    Bodies that fit the estimated wire budget keep the exact original bytes.
+    Only an overage warrants inspecting image geometry or running the codec.
     """
     # Walk the document once for node-side number and protocol conversion headroom.
     # Images are replaced as strings, so this figure stays valid for the whole pass.
@@ -547,20 +542,13 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, anthropic=Fa
     def omit(image, reason='budget'):
         """Swap the image for a text placeholder and update the running measure.
 
-        Dropping an image must never make the request bigger than the one it
-        replaced, so a placeholder that would not actually shrink the body is
-        rolled back. Real placeholders are ~70 bytes, far below any image that
-        reaches this path, but the check keeps the invariant unconditional.
+        Only inline images with a smaller replacement can be omitted.
         """
         nonlocal changed, measured
         old_bytes = image.json_bytes
-        image.omit(reason)
-        new_bytes = len(serializer(image.part))
-        if new_bytes >= old_bytes:
-            image.restore(serializer)
+        if not image.inline or not image.omit(serializer, reason):
             return False
-        image.json_bytes = new_bytes
-        measured += new_bytes - old_bytes
+        measured += image.json_bytes - old_bytes
         stats['removed'] += 1
         changed = True
         return True
@@ -575,7 +563,7 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, anthropic=Fa
         return body, stats
 
     measured, serializer = _measure(doc, images)
-    retained = len(images) - stats['removed']
+    retained = sum(image.inline for image in images)
     for image in images:
         if measured < ceiling or retained <= PRESERVE_IMAGES:
             break
@@ -593,7 +581,8 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, anthropic=Fa
         # ceiling -- never on the forwarding path. An image whose header cannot be
         # read keeps `size = None` and is planned last.
         for image in inline:
-            image.dimensions()
+            if image.raw_bytes > MIN_IMAGE_BYTES:
+                image.dimensions()
         jobs = _select_images(images, measured, ceiling)
 
     def encode(image, target):
@@ -616,11 +605,9 @@ def reduce_images(doc, body, reservation, limit=GATEWAY_BODY_BYTES, anthropic=Fa
             omit(image, 'unsupported or undecodable image format')
             continue
         data, media_type = result
-        # A re-encode is only adopted when it actually helps: it shrank the image,
-        # or its dimensions were unknown until the codec ran (a format with no
-        # header parser here). Otherwise the original wins, keeping the client's
-        # bytes and the prompt-cache prefix intact.
-        if image.size is None or len(data) < image.raw_bytes:
+        # Even an unfamiliar format can grow on re-encode. Keep the original in
+        # that case so the fallback does not have to omit additional images.
+        if len(data) < image.raw_bytes:
             old_bytes = image.json_bytes
             image.replace(data, media_type)
             measured += image.json_bytes - old_bytes

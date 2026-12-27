@@ -25,7 +25,10 @@ jobs:
         run: python -m py_compile deploy/cnb-register.py deploy/imgsanitize.py deploy/image_budget.py deploy/cnb_accounts.py deploy/cnb_pool.py
 
       - name: Syntax-check shell scripts
-        run: bash -n deploy/cnb-ai-watchdog.sh deploy/bootstrap-accounts.sh install.sh smoke-test.sh
+        run: |
+          for script in deploy/cnb-ai-watchdog.sh deploy/bootstrap-accounts.sh install.sh smoke-test.sh; do
+            bash -n "$script"
+          done
 
       # A client key and a registration token must never be committed: the
       # registry keeps only a digest, and the secrets live on the relay host.

@@ -34,6 +34,7 @@ from http.client import HTTPException, IncompleteRead
 import json
 import os
 import re
+import select
 import signal
 import socket
 import ssl
@@ -71,6 +72,8 @@ CONF = {
     # requests to it; the default keeps existing single-instance deployments.
     'listen_port': _positive_int_env('CNB_RELAY_LISTEN_PORT', 9004, 65535),
     'body_buffer_bytes': _positive_int_env('CNB_RELAY_BODY_BUFFER_BYTES', 512 * 1024 * 1024),
+    'prepare_concurrency': _positive_int_env('CNB_RELAY_PREPARE_CONCURRENCY', 2),
+    'connect_timeout': 10,
     'upstream_timeout': 3600,
     'request_timeout': 60,
     'live_timeout': 2.0,
@@ -83,7 +86,7 @@ _live = {}
 _cap_lock = threading.Lock()
 _capability = {}
 _repair_gate = threading.Lock()
-_prepare_gate = threading.BoundedSemaphore(2)
+_prepare_gate = threading.BoundedSemaphore(CONF['prepare_concurrency'])
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -91,8 +94,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_opener = urllib.request.build_opener(_NoRedirect)
-
+_tls_context = ssl.create_default_context()
+_opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=_tls_context))
 
 
 class BodyBufferBusy(Exception):
@@ -165,9 +168,14 @@ class _BodyReservation:
             raise BodyBufferLimit(CONF['body_buffer_bytes'] // 4)
         self.grow(source_size * 4)
 
+    def retain(self, size):
+        """Give back scratch space while keeping live request buffers charged."""
+        if size < self.size:
+            self._buffers.release(self.size - size)
+            self.size = size
+
     def release(self):
-        self._buffers.release(self.size)
-        self.size = 0
+        self.retain(0)
 
 
 _body_buffers = _BodyBuffers()
@@ -196,8 +204,8 @@ def registry_snapshot():
     mutable module cache after releasing the lock could otherwise combine an old
     document with a newer key index (or route to an account already removed).
     """
-    stamp = cnb_accounts.load_stamp(CONF['accounts'])
     with _registry_lock:
+        stamp = cnb_accounts.load_stamp(CONF['accounts'])
         if stamp != _registry['stamp']:
             try:
                 doc = cnb_accounts.load(CONF['accounts'])
@@ -230,7 +238,7 @@ def bearer_token(header):
     return header.strip() if len(parts) == 1 else ''
 
 
-def resolve_route(key):
+def resolve_route(key, snapshot=None):
     """Route a client key: a one-account route, a pool route, or None.
 
     Returns ``('account', account_id, entry)`` for an account key and
@@ -239,7 +247,8 @@ def resolve_route(key):
     """
     if not key:
         return None
-    snapshot = registry_snapshot()
+    if snapshot is None:
+        snapshot = registry_snapshot()
     doc = snapshot['doc']
     if doc is None:
         return None
@@ -266,12 +275,14 @@ class _Targets(list):
       single-account invariant the whole relay depends on.
     """
 
-    __slots__ = ('head', 'pooled')
+    __slots__ = ('head', 'pooled', 'chain', 'expected')
 
-    def __init__(self, pairs, head, pooled=False):
+    def __init__(self, pairs, head, pooled=False, chain=(), expected=None):
         super().__init__(pairs)
         self.head = head
         self.pooled = pooled
+        self.chain = chain
+        self.expected = expected
 
 
 class _PoolRoute:
@@ -306,7 +317,7 @@ class _PoolRoute:
 # must keep using the account that answered -- including one from a different
 # client carrying the same system key.
 # ---------------------------------------------------------------------------
-_cursor_lock = threading.Lock()
+_cursor_lock = threading.RLock()
 _cursor = {'stamp': False, 'month': '', 'active': ''}
 
 
@@ -324,30 +335,32 @@ def active_account(chain):
     if not chain:
         return ''
     path = CONF['pool_state']
-    stamp = cnb_pool.state_stamp(path)
-    month = cnb_pool.current_month()
     with _cursor_lock:
+        stamp = cnb_pool.state_stamp(path)
+        month = cnb_pool.current_month()
         if stamp != _cursor['stamp'] or month != _cursor['month']:
             _cursor.update(stamp=stamp, month=month, active=cnb_pool.load_state(path))
         remembered = _cursor['active']
     return remembered if remembered in chain else chain[0]
 
 
-def remember_active(account_id):
+def remember_active(account_id, expected=None, chain=()):
     """Persist the pool cursor; failures are logged, never raised.
 
-    The cursor only optimizes "which member to try first"; the chain is still
-    authoritative, and the next request starts at the head if this write failed.
+    Automatic failovers compare the current choice with the one that actually
+    failed. A late quota response must not undo a newer manual switch.
     """
     if not account_id:
         return
     path = CONF['pool_state']
-    if not cnb_pool.save_state(account_id, path):
-        note('pool cursor not written to %s (read-only?); next request uses the head'
-             % path)
     with _cursor_lock:
+        if expected is not None and active_account(chain) != expected:
+            return False
+        if not cnb_pool.save_state(account_id, path):
+            note('pool cursor not written to %s; keeping the new choice in memory' % path)
         _cursor.update(stamp=cnb_pool.state_stamp(path),
                        month=cnb_pool.current_month(), active=account_id)
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -374,8 +387,7 @@ def account_org(entry):
 
 def pool_view(doc=None):
     """The pool as the settings page sees it, or None when no pool exists."""
-    snapshot = registry_snapshot()
-    doc = snapshot['doc'] if doc is None else doc
+    doc = registry() if doc is None else doc
     if doc is None:
         return None
     chain = cnb_accounts.chain_of(doc)
@@ -511,7 +523,7 @@ _REMEMBERED_LIMIT_FLOOR = 1 * 1024 * 1024
 _REMEMBERED_LIMIT_TTL = 60.0
 
 # Statuses this relay buffers instead of streaming: 3xx is a recycle signal and
-# 401 may be one too; 400/402/403/413 can carry "out of AI credits", and 400/413
+# 401 may be one too; 400/402/403 can carry "out of AI credits", and 400/413
 # already had to be read for the tool-pair retry and the remembered body cap.
 # Everything else streams untouched.
 _BUFFERED_STATUS = frozenset((301, 302, 303, 307, 308, 400, 401, 402, 403, 413))
@@ -728,7 +740,9 @@ def repaired_body(body, limit, reservation, anthropic=False):
         return body
     try:
         try:
-            reservation.for_repair(len(body))
+            # The admitted upload already includes this body and, for a
+            # rewritten request, the original bytes still held by the caller.
+            reservation.grow(reservation.size + 3 * len(body))
             doc = json.loads(body)
             if not isinstance(doc, dict) or not repair_tool_messages(doc):
                 return body
@@ -806,8 +820,8 @@ class _UpstreamPool:
         """Remove and return an idle connection for key (oldest first), else None.
 
         Oldest-first keeps the newest sockets in the pool, which are the ones
-        least likely to have been closed by the peer; a stale pick is retried on
-        a fresh connection by open_upstream().
+        least likely to have been closed by the peer. open_upstream checks an
+        idle socket for a pending disconnect before sending the request.
         """
         cutoff = time.monotonic() - self._ttl
         expired = []
@@ -876,13 +890,17 @@ def _origin(url):
 
 def _new_connection(scheme, host, port):
     if scheme == 'https':
-        # Reuse the opener's TLS policy so certificate verification matches the
-        # rest of the module rather than silently relaxing it.
-        handler = next((h for h in _opener.handlers
-                        if isinstance(h, urllib.request.HTTPSHandler)), None)
-        context = getattr(handler, '_context', None) or ssl.create_default_context()
-        return http.client.HTTPSConnection(host, port, timeout=CONF['upstream_timeout'], context=context)
-    return http.client.HTTPConnection(host, port, timeout=CONF['upstream_timeout'])
+        return http.client.HTTPSConnection(host, port, timeout=CONF['connect_timeout'], context=_tls_context)
+    return http.client.HTTPConnection(host, port, timeout=CONF['connect_timeout'])
+
+
+def _idle_disconnected(conn):
+    # HTTP/1.1 has no unsolicited application bytes between requests. A readable
+    # socket here usually means EOF. Discard it before any POST bytes are sent.
+    try:
+        return conn.sock is None or bool(select.select([conn.sock], [], [], 0)[0])
+    except (OSError, ValueError):
+        return True
 
 
 class _PooledResponse:
@@ -906,11 +924,18 @@ class _PooledResponse:
         if self._done:
             return
         self._done = True
+        # http.client detaches a Connection: close response from the connection.
+        # Closing only the connection would leave its reader open on cancellation.
+        _close_quietly(self._raw)
         self._on_done(self._conn, complete and not self._raw.will_close)
 
     def read(self, amt=None):
         try:
             data = self._raw.read(amt)
+            # With a size argument http.client silently returns a short read on
+            # premature EOF, even when the peer promised more bytes.
+            if self.length and (amt is None or len(data) < amt):
+                raise IncompleteRead(data, self.length)
         except (OSError, HTTPException):
             self._finish(False)
             raise
@@ -921,10 +946,12 @@ class _PooledResponse:
     def read1(self, amt):
         try:
             data = self._raw.read1(amt)
+            if not data and amt and self.length:
+                raise IncompleteRead(b'', self.length)
         except (OSError, HTTPException):
             self._finish(False)
             raise
-        if not data:
+        if not data and amt:
             self._finish(True)
         return data
 
@@ -943,30 +970,54 @@ def open_upstream(url, body, headers, method='POST'):
     """Send one request over a pooled upstream connection.
 
     Returns a response-like object (status/headers/read/read1/close), or None on
-    a transport failure. A reused socket the peer already closed fails before
-    any response byte is read, so that one case retries on a fresh connection
-    instead of surfacing a spurious failure.
+    a transport failure. After sending starts, a broken socket cannot tell us
+    whether the workspace already accepted a POST. Never replay such a request.
     """
     key, target = _origin(url)
     for reused in (True, False):
         conn = _pool.take(key) if reused else None
+        while conn is not None and _idle_disconnected(conn):
+            _close_quietly(conn)
+            conn = _pool.take(key)
         is_reused = conn is not None
         if conn is None:
             conn = _new_connection(*key)
         try:
+            # A cold TCP/TLS handshake or stalled upload must not hold the body
+            # reservation for the hour allowed between upstream stream events.
+            if conn.sock is None:
+                conn.connect()
+            conn.sock.settimeout(CONF['request_timeout'])
             conn.request(method, target, body=body, headers=headers)
+            conn.sock.settimeout(CONF['upstream_timeout'])
             raw = conn.getresponse()
         except TimeoutError:
             _close_quietly(conn)
             return None
         except (OSError, HTTPException):
             _close_quietly(conn)
-            if is_reused:
+            if is_reused and method in ('GET', 'HEAD'):
                 continue  # stale idle socket: one fresh attempt below
             return None
 
         return _PooledResponse(conn, raw, lambda c, reusable, k=key: (
             _pool.give(k, c) if reusable else _close_quietly(c)))
+    return None
+
+
+def _read_refusal(response):
+    """Only classify complete, bounded refusals, never a partial JSON prefix."""
+    try:
+        remaining = getattr(response, 'length', None)
+        if not isinstance(remaining, int) or remaining <= 65536:
+            payload = response.read(65537)
+            if len(payload) <= 65536:
+                return response.status, payload
+        note('oversized upstream refusal status=%d' % response.status)
+    except (OSError, HTTPException) as exc:
+        note('upstream refusal interrupted status=%d error=%s' % (response.status, type(exc).__name__))
+    finally:
+        response.close()
     return None
 
 
@@ -981,14 +1032,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _route(self):
+    def _route(self, snapshot):
         """The route this request's credential selects, or None on an unknown key.
 
         The key picks the account; an unknown key is refused here so no request
         ever reaches a workspace that does not own it.
         """
         return resolve_route(bearer_token(self.headers.get('Authorization', ''))
-                             or bearer_token(self.headers.get('x-api-key', '')))
+                             or bearer_token(self.headers.get('x-api-key', '')), snapshot)
 
     def _pool_targets(self, route):
         """The ordered candidates for this request, the active account first.
@@ -1009,7 +1060,7 @@ class Handler(BaseHTTPRequestHandler):
                 note('pool member %r has no registered workspace; skipped' % account_id)
         # `route.chain[0]` is the highest-priority member, which is where the
         # cursor belongs whenever no account is usable.
-        return _Targets(targets, route.chain[0], pooled=True)
+        return _Targets(targets, route.chain[0], pooled=True, chain=route.chain, expected=active)
 
     def _require_route(self):
         """(account_id, [(account_id, base), ...]) or None after answering the error.
@@ -1017,7 +1068,11 @@ class Handler(BaseHTTPRequestHandler):
         The first candidate is the account to send to now; the rest are the
         failover order. An account route has exactly one candidate.
         """
-        routed = self._route()
+        snapshot = registry_snapshot()
+        if snapshot['doc'] is None:
+            self._unavailable('account registry unavailable; retry shortly')
+            return None
+        routed = self._route(snapshot)
         if routed is None:
             self._invalid_key()
             return None
@@ -1036,15 +1091,6 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return targets[0][0], targets
 
-    def _quota_failover(self, account_id, next_account):
-        """Record a switch: the pool now uses `next_account` for every request.
-
-        Writing the cursor before the retry means a client that gives up mid-
-        failover still leaves the pool on the account that answered next time.
-        """
-        note('pool switch %s -> %s (AI credits exhausted)' % (account_id, next_account))
-        remember_active(next_account)
-
     @staticmethod
     def _credential_headers(headers, account_id, pooled):
         """The headers to send for one attempt.
@@ -1058,16 +1104,20 @@ class Handler(BaseHTTPRequestHandler):
         is reported as an unavailable account rather than silently sending a
         credential that is certain to be refused.
         """
-        if not pooled:
-            return headers
-        key = cnb_accounts.client_key(account_id)
+        # Normalize Bearer scheme/spacing just as _route did. The workspace
+        # compares the exact string. Never pass a second unrelated credential.
+        authorization = bearer_token(headers.get('Authorization', ''))
+        key = (cnb_accounts.client_key(account_id) if pooled else
+               authorization or bearer_token(headers.get('x-api-key', '')))
         if not key:
             note('pool member %r has no readable client key; skipped' % account_id)
             return None
         substituted = dict(headers)
-        if 'Authorization' in substituted:
+        if authorization:
             substituted['Authorization'] = 'Bearer ' + key
-        if 'x-api-key' in substituted:
+            substituted.pop('x-api-key', None)
+        else:
+            substituted.pop('Authorization', None)
             substituted['x-api-key'] = key
         return substituted
 
@@ -1125,6 +1175,9 @@ class Handler(BaseHTTPRequestHandler):
         return hmac.compare_digest(cnb_accounts.key_digest(key), digest)
 
     def _pool_refuse(self):
+        if registry() is None:
+            return self._send(503, _dump({'ok': False, 'error': 'registry-unavailable'}),
+                              'application/json', {'Cache-Control': 'no-store', 'Retry-After': '10'})
         return self._send(401, _dump({'ok': False, 'error': 'invalid api key'}),
                           'application/json', {'Cache-Control': 'no-store'})
 
@@ -1165,15 +1218,9 @@ class Handler(BaseHTTPRequestHandler):
     def _forward(self, method):
         """Pass a non-completion request to the account's workspace unchanged.
 
-        `/v1/models`, `/v1/messages`, `/v1/messages/count_tokens` and `/usage` are
-        cheap and carry the same credential as completions, so they route by the
-        same key rather than through one shared upstream. Completion bodies get
-        the admission and image treatment in `_post_completions`;
-        everything here is forwarded byte-exact.
-
-        On the pool route a quota refusal moves to the next chain member exactly
-        as it does for completions: the refusal produced no answer, so resending
-        is safe even for POST /v1/messages.
+        Token counting gets upload admission but no image rewriting. As with
+        completions, retain the budget for the entire pass across pool members,
+        then release the body before streaming.
         """
         routed = self._require_route()
         if routed is None:
@@ -1183,7 +1230,6 @@ class Handler(BaseHTTPRequestHandler):
                    ('Authorization', 'Content-Type', 'Accept', 'User-Agent',
                     'x-api-key', 'anthropic-version', 'anthropic-beta')
                    if self.headers.get(key)}
-        body = b''
         if method == 'POST':
             # The forwarding path keeps bodies byte-exact, so it must reject
             # framing it cannot preserve rather than silently forwarding an empty
@@ -1195,45 +1241,49 @@ class Handler(BaseHTTPRequestHandler):
             if transfer not in ('', 'chunked') or (transfer and self.headers.get('Content-Length') is not None):
                 return self._json_error(400, 'unsupported request framing')
             try:
-                length = int(self.headers.get('Content-Length', '0') or 0)
+                raw_length = self.headers.get('Content-Length', '0')
+                if not re.fullmatch(r'[0-9]+', raw_length):
+                    raise ValueError()
+                length = int(raw_length)
             except ValueError:
                 return self._json_error(400, 'invalid Content-Length')
-            if not transfer and (length < 0 or length > CONF['body_buffer_bytes']):
+            if not transfer and length > CONF['body_buffer_bytes']:
                 return self._json_error(413, 'request exceeds current server capacity; ' + _REDUCE,
                                         CONF['body_buffer_bytes'])
-            reservation = None
-            try:
-                # Fixed-length and chunked bodies share the same upload budget.
-                # The workspace capability bounds this route too; completions
-                # apply the separate fixed gateway/image budget after admission.
+        reservation = None
+        body = b''
+        try:
+            if method == 'POST':
                 limit = min(body_limit(targets[0][1]), CONF['body_buffer_bytes'])
                 if not transfer and length > limit:
                     return self._json_error(413, 'request exceeds current server capacity; ' + _REDUCE,
                                             limit)
                 try:
                     reservation = _body_buffers.reserve(length if not transfer else 1)
+                    if transfer:
+                        body = self._read_chunked(limit, reservation)
+                    elif length:
+                        body = self.rfile.read(length)
+                        if len(body) != length:
+                            return self._json_error(400, 'incomplete request body')
                 except BodyBufferLimit as exc:
                     return self._json_error(413, str(exc), exc.limit)
                 except BodyBufferBusy:
                     return self._busy()
-                if transfer:
-                    body = self._read_chunked(limit, reservation)
-                elif length:
-                    body = self.rfile.read(length)
-                    if len(body) != length:
-                        return self._json_error(400, 'incomplete request body')
-            except BodyBufferLimit as exc:
-                return self._json_error(413, str(exc), exc.limit)
-            except BodyBufferBusy:
-                return self._busy()
-            except (OSError, socket.timeout):
-                return self._json_error(408, 'request body read timed out')
-            except ValueError as exc:
-                return self._json_error(400, str(exc))
-            finally:
-                # Release before streaming: a long reply holds no upload quota.
-                if reservation is not None:
-                    reservation.release()
+                except OSError:
+                    return self._json_error(408, 'request body read timed out')
+                except ValueError as exc:
+                    return self._json_error(400, str(exc))
+            settled = self._forward_response(method, body, headers, targets)
+        finally:
+            body = None
+            if reservation is not None:
+                reservation.release()
+        if settled is None:
+            return self._unavailable()
+        return self._handle_response(*settled)
+
+    def _forward_response(self, method, body, headers, targets):
         pooled = getattr(targets, 'pooled', False)
         for index, (account_id, base) in enumerate(targets):
             attempt_headers = self._credential_headers(headers, account_id, pooled)
@@ -1241,22 +1291,21 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             response = open_upstream(base + self.path, body, attempt_headers, method=method)
             if response is None:
-                note('upstream unavailable account=%s path=%s' % (account_id, self.path))
-                return self._unavailable()
+                note('upstream unavailable account=%s method=%s' % (account_id, method))
+                return None
             if response.status not in _BUFFERED_STATUS:
-                return self._handle_response(response, base, account_id)
+                return response, base, account_id
             # Buffer the refusal: a pool needs to read "out of credits" before it
             # can decide to switch, and the recycle/cap answers below need the
             # body anyway. Refusal bodies are small.
-            try:
-                buffered = (response.status, response.read(65536))
-            finally:
-                response.close()
+            buffered = _read_refusal(response)
+            if buffered is None:
+                return None
             if not self._quota_switch(account_id, buffered, targets, index):
-                return self._handle_response(response, base, account_id, buffered)
+                return response, base, account_id, buffered
         # Every candidate was skipped for want of a readable key, so nothing was
         # sent and nothing was answered; say so instead of dropping the request.
-        return self._unavailable()
+        return None
 
     def _handle_response(self, resp, base, account_id='', buffered=None):
         """Answer one upstream outcome, streaming a live 2xx/5xx as it arrives.
@@ -1272,17 +1321,30 @@ class Handler(BaseHTTPRequestHandler):
         if buffered is None and resp.status not in _BUFFERED_STATUS:
             return self._relay(resp)
         if buffered is None:
-            try:
-                buffered = (resp.status, resp.read(65536))
-            finally:
-                resp.close()
+            buffered = _read_refusal(resp)
+            if buffered is None:
+                return self._unavailable()
         status, payload = buffered
+        # Live workspace 503s stream with their original headers. The buffered
+        # 503 is local JSON/codec contention, just like upload admission in _busy.
+        if status == 503:
+            return self._send(status, payload, 'application/json', {'Retry-After': '2',
+                                                                    'Cache-Control': 'no-store'})
         if 300 <= status < 400:
             note('workspace redirect -> 503 account=%s' % (account_id or '-'))
             return self._unavailable()
-        if status == 401 and is_stale_auth(payload) and not upstream_alive(base):
-            note('recycle auth error -> 503 account=%s' % (account_id or '-'))
-            return self._unavailable()
+        if status == 401:
+            # This key already passed the relay. A failed second hop must never
+            # make DSH invalidate the user's first-hop key.
+            if is_stale_auth(payload) and not upstream_alive(base):
+                note('recycle auth error -> 503 account=%s' % (account_id or '-'))
+                return self._unavailable()
+            note('workspace authentication failed account=%s' % (account_id or '-'))
+            return self._unavailable('workspace authentication failed; check the registered workspace key')
+        if status == 400 and b'MODEL_' in payload:
+            code = re.search(rb'"code"\s*:\s*"(MODEL_[A-Z_]{1,48})"', payload)
+            if code:
+                note('model unavailable account=%s code=%s' % (account_id or '-', code[1].decode('ascii')))
         return self._send(status, payload, 'application/json')
 
     def _quota_switch(self, account_id, buffered, targets, index):
@@ -1308,9 +1370,14 @@ class Handler(BaseHTTPRequestHandler):
             # account rather than begin with whichever one happened to be last.
             note('pool exhausted: all %d chain member(s) answered out of AI credits'
                  % len(targets))
-            remember_active(targets.head)
+            remember_active(targets.head, targets.expected, targets.chain)
             return False
-        self._quota_failover(account_id, targets[index + 1][0])
+        next_account = targets[index + 1][0]
+        if remember_active(next_account, targets.expected, targets.chain):
+            targets.expected = next_account
+            note('pool switch %s -> %s (AI credits exhausted)' % (account_id, next_account))
+        else:
+            note('pool cursor changed during request; retaining newer selection')
         return True
 
     def _read_chunked(self, limit, reservation):
@@ -1444,6 +1511,7 @@ class Handler(BaseHTTPRequestHandler):
         order = targets or [(None, base)]
         account_id = order[0][0]
         input_bytes = len(body)
+        original = body
         started = time.monotonic()
         try:
             body, stats = prepare_client_body(body, reservation, GATEWAY_BODY_BYTES, anthropic=anthropic)
@@ -1457,6 +1525,10 @@ class Handler(BaseHTTPRequestHandler):
             note('image budget input_bytes=%d output_bytes=%d images=%d compressed=%d omitted=%d ms=%d'
                  % (input_bytes, len(body), stats['images'], stats['compressed'], stats['removed'],
                     (time.monotonic() - started) * 1000))
+        # JSON trees and image scratch have gone out of scope. Keep just the
+        # live upload(s) charged while waiting for potentially slow headers.
+        retained = input_bytes + (len(body) if body is not original else 0)
+        reservation.retain(retained)
         pooled = getattr(targets, 'pooled', False)
         for index, (account_id, target_base) in enumerate(order):
             attempt_headers = headers if account_id is None else self._credential_headers(
@@ -1465,6 +1537,7 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             outcome = self._send_completion(body, reservation, target_base, limit, attempt_headers,
                                             anthropic=anthropic)
+            reservation.retain(retained)  # a 11133 retry may have needed scratch
             if outcome is None:
                 return None
             if not pooled or not isinstance(outcome, tuple):
@@ -1490,11 +1563,10 @@ class Handler(BaseHTTPRequestHandler):
             response = open_upstream(base + self.path, attempt_body, headers)
             if response is None or response.status not in _BUFFERED_STATUS:
                 return response
-            try:
-                payload = response.read(65536)
-                status = response.status
-            finally:
-                response.close()
+            buffered = _read_refusal(response)
+            if buffered is None:
+                return None
+            status, payload = buffered
             if not repaired and status == 413:
                 remember_limit(base, payload)
             elif not repaired and is_parameter_refusal(status, payload):
@@ -1515,13 +1587,17 @@ class Handler(BaseHTTPRequestHandler):
             for key, value in resp.headers.items():
                 if key.lower() not in ('content-length', 'transfer-encoding', 'connection', 'keep-alive', 'server', 'date'):
                     self.send_header(key, value)
-            self.send_header('Transfer-Encoding', 'chunked')
+            bodyless = self.command == 'HEAD' or resp.status in (204, 304) or resp.status < 200
+            if not bodyless:
+                self.send_header('Transfer-Encoding', 'chunked')
             # This handler always closes the connection afterwards, so it must
             # say so. Without the header a keep-alive client treats the finished
             # response as reusable and sends its next request into a socket the
             # relay is closing, which surfaces as a spurious connection reset.
             self.send_header('Connection', 'close')
             self.end_headers()
+            if bodyless:
+                return
             while True:
                 phase = 'upstream_read'
                 chunk = resp.read1(65536)

@@ -15,7 +15,8 @@
 # The fixed domain itself is probed once: it is shared by every account, so a
 # dead domain is reported once rather than once per account.
 #
-# Concurrency is guarded with flock; state lives in /var/lib/cnb-ai-watchdog.
+# A single cron run owns the flock. Within a run, up to four accounts can
+# recover concurrently; their state files in /var/lib/cnb-ai-watchdog are disjoint.
 #
 # Config: environment or /etc/cnb-ai-watchdog.env (chmod 600; see docs/DEPLOYMENT.md)
 # Log:    /var/log/cnb-ai-watchdog.log (rotated at 5 MiB -> .1)
@@ -44,6 +45,7 @@ FIXED="${FIXED_URL:-}"
 ACCOUNTS="${CNB_ACCOUNTS_FILE:-/etc/cnb-ai/config/accounts.json}"
 API="${CNB_API:-https://api.cnb.cool}"
 PYTHON="${PYTHON:-python3}"
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd) || exit 1
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
 
@@ -80,7 +82,7 @@ oneline() { printf '%s' "$1" | tr '\n\r\t' '   ' | head -c "${2:-200}"; }
 # Healthy means HTTP 200 with a JSON body whose status is "ok".
 probe_url() {
   local url="$1" raw code body
-  raw=$(curl -s --max-time "$PROBE_TIMEOUT" -w '\n%{http_code}' "$url" 2>/dev/null) || true
+  raw=$(curl -s --max-time "$PROBE_TIMEOUT" --max-filesize 65536 -w '\n%{http_code}' "$url" 2>/dev/null) || raw=""
   if [ -z "$raw" ]; then
     PROBE_CODE="000"; PROBE_BODY="(no response / timeout)"
     return 1
@@ -109,7 +111,7 @@ sys.exit(0 if isinstance(doc, dict) and doc.get("status") == "ok" else 1)
 # here; per-account upstream health is judged by probe_url.
 probe_relay() {
   local raw code
-  raw=$(curl -s --max-time "$PROBE_TIMEOUT" -o /dev/null -w '%{http_code}' "$1" 2>/dev/null) || true
+  raw=$(curl -s --max-time "$PROBE_TIMEOUT" -o /dev/null -w '%{http_code}' "$1" 2>/dev/null) || raw=""
   case "$raw" in
     2[0-9][0-9]) PROBE_CODE="$raw"; return 0 ;;
     '') PROBE_CODE="000"; return 1 ;;
@@ -122,12 +124,13 @@ probe_relay() {
 api_call() {
   local token="$1" method="$2" url="$3" data="${4:-}" timeout="${5:-30}" raw
   local args=(-s --max-time "$timeout" -X "$method" "$url"
-              -H "Authorization: Bearer $token"
+              -H @-
               -H 'Content-Type: application/json'
               -H 'Accept: application/json'
               -w '\n%{http_code}')
   [ -n "$data" ] && args+=(-d "$data")
-  raw=$(curl "${args[@]}" 2>/dev/null) || true
+  # Pass credentials on stdin, not in the process list.
+  raw=$(curl "${args[@]}" <<<"Authorization: Bearer $token" 2>/dev/null) || raw=""
   if [ -z "$raw" ]; then
     API_CODE="000"; API_BODY="(no response / timeout)"
     return 1
@@ -138,23 +141,39 @@ api_call() {
   return 0
 }
 
-# Each account is emitted as one line: id<TAB>repo<TAB>token<TAB>reg_token<TAB>port<TAB>upstream
-# The registry is the single source of truth; a malformed file is a config error.
+# id|repo|token|reg_token|port|upstream. Use the same schema and defaults as
+# the relay before accepting a filename, a host or an account credential.
 account_lines() {
-  "$PYTHON" - "$ACCOUNTS" <<'PY'
-import json, sys
+  "$PYTHON" -I - "$ACCOUNTS" "$SCRIPT_DIR" <<'PY'
+import sys
+sys.path[:0] = [sys.argv[2], "/opt/cnb-imgre"]
+import cnb_accounts
 try:
-    doc = json.load(open(sys.argv[1], encoding='utf-8'))
-except (OSError, ValueError) as exc:
+    doc = cnb_accounts.load(sys.argv[1])
+except cnb_accounts.RegistryError as exc:
     print('ERROR %s' % exc, file=sys.stderr)
     sys.exit(1)
-for account_id, entry in sorted((doc.get('accounts') or {}).items()):
-    if not entry.get('repo') or not entry.get('cnb_token'):
+for account_id, entry in sorted(doc['accounts'].items()):
+    if not entry['repo'] or not entry['cnb_token']:
         continue
-    print('|'.join(str(x or '') for x in (
-        account_id, entry.get('repo'), entry.get('cnb_token'),
-        entry.get('reg_token'), entry.get('port') or 9002, entry.get('upstream'))))
+    print('|'.join((account_id, entry['repo'], entry['cnb_token'],
+                    entry['reg_token'], str(entry['port']), entry['upstream'])))
 PY
+}
+
+# A boot or probe can overlap a manual cutover, key rotation, or removal.
+# Only the original row (or the same account already on the intended target)
+# is safe to update. A different account changing must not block recovery.
+account_current() {
+  local current row
+  current=$(account_lines) || return 1
+  while IFS= read -r row; do
+    if [ "$row" = "$ACCOUNT_SNAPSHOT" ] ||
+        { [ -n "${1:-}" ] && [ "$row" = "${ACCOUNT_SNAPSHOT%|*}|$1" ]; }; then
+      return 0
+    fi
+  done <<< "$current"
+  return 1
 }
 
 # list_running_info <token> <repo>: sets LIST_INFO="<sn> <business_id>" for the
@@ -166,7 +185,7 @@ list_running_info() {
   api_call "$1" GET "$API/workspace/list?slug=$2" "" 20 || return 2
   [ "$API_CODE" = "200" ] || return 2
   LIST_INFO=$(printf '%s' "$API_BODY" | "$PYTHON" -c '
-import sys, json
+import sys, json, re
 try:
     d = json.load(sys.stdin)
 except Exception:
@@ -174,7 +193,8 @@ except Exception:
 if not isinstance(d, dict):
     sys.exit(2)
 items = d.get("list", d.get("data"))
-if not isinstance(items, list) or any(not isinstance(x, dict) for x in items):
+if not isinstance(items, list) or any(not isinstance(x, dict) or
+        not isinstance(x.get("status"), str) or not x["status"].strip() for x in items):
     sys.exit(2)
 running = [x for x in items if str(x.get("status", "")).lower() == "running"]
 running.sort(key=lambda x: str(x.get("create_time") or ""), reverse=True)
@@ -183,7 +203,7 @@ if not running:
     sys.exit(3 if any(str(x.get("status", "")).lower() in transitional for x in items) else 1)
 sn = running[0].get("sn") or ""
 bid = running[0].get("business_id") or ""
-if not sn or not bid:
+if not re.fullmatch(r"[A-Za-z0-9_.:-]+", str(sn)) or not re.fullmatch(r"[a-z0-9]+", str(bid)):
     sys.exit(2)
 print("%s %s" % (sn, bid))
 ')
@@ -192,16 +212,26 @@ print("%s %s" % (sn, bid))
 # register_upstream <reg_token> <business_id> <reg_url> <port>: point the account
 # at that workspace. The registration service re-checks health before switching.
 register_upstream() {
-  local rt="$1" bid="$2" url="$3" port="$4" uri resp
-  uri="https://${bid}-${port}.cnb.run"
-  resp=$(curl -s --max-time 45 -X POST "$url" \
-           -H "X-Reg-Token: $rt" -H 'Content-Type: application/json' \
-           -d "{\"uri\":\"$uri\"}" 2>/dev/null) || true
-  log "REGISTER: uri=$uri resp=$(oneline "$resp" 200)"
-  case "$resp" in
-    *'"ok": true'*|*'"ok":true'*) return 0 ;;
-  esac
-  return 1
+  local rt="$1" bid="$2" url="$3" port="$4" host raw code body
+  host="${bid}-${port}.cnb.run"
+  [ -n "$rt" ] || return 1
+  account_current "$host" || return 1
+  raw=$(curl -s --max-time 45 --max-filesize 65536 -X POST "$url" \
+          -H @- -H 'Content-Type: application/json' -w '\n%{http_code}' \
+          -d "{\"uri\":\"https://$host\"}" <<<"X-Reg-Token: $rt" 2>/dev/null) || raw=""
+  code="${raw##*$'\n'}"
+  body="${raw%$'\n'*}"
+  log "REGISTER: upstream=$host http=${code:-000} resp=$(oneline "$body" 200)"
+  [ "$code" = 200 ] || return 1
+  printf '%s' "$body" | "$PYTHON" -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except (ValueError, OSError, RecursionError):
+    sys.exit(1)
+sys.exit(0 if isinstance(doc, dict) and doc.get("ok") is True and
+            doc.get("upstream") == sys.argv[1] else 1)
+' "$host"
 }
 
 # start_workspace <token> <repo>: dispatch workspace/start (only when nothing is
@@ -215,6 +245,7 @@ start_workspace() {
     log "START: cooling down ($((now - last))s < ${START_COOLDOWN}s since last dispatch), skip"
     return 1
   fi
+  account_current || return 1
   api_call "$token" POST "$API/$repo/-/workspace/start" '{"branch":"main"}' 60
   log "START: workspace/start http=$API_CODE resp=$(oneline "$API_BODY" 300)"
   case "$API_CODE:$API_BODY" in
@@ -226,13 +257,13 @@ start_workspace() {
   return 1
 }
 
-# fake_death <token> <repo> <expected_sn>: SECOND-LEVEL recovery for "workspace
+# fake_death <token> <repo> <expected_sn> <expected_bid> <port>: recovery for "workspace
 # alive, proxy dead". Stops the running workspace and starts a fresh one.
 #   - only ever stops an sn that workspace/list reports status=running right now;
 #   - 30 min cooldown (state file last_fakedeath) to avoid stop/start loops;
 #   - every failure is logged and returns non-zero, never retried in a loop.
 fake_death() {
-  local token="$1" repo="$2" sn="$3" now last info fresh_sn fresh_bid
+  local token="$1" repo="$2" sn="$3" bid="$4" port="$5" now last info fresh_sn fresh_bid
   now=$(date +%s)
   last=$(cat "$LAST_FAKEDEATH_FILE" 2>/dev/null || echo 0)
   case "$last" in ''|*[!0-9]*) last=0 ;; esac
@@ -253,8 +284,20 @@ fake_death() {
     log "FAKEDEATH: workspace/list returned an empty sn, abort without stop"
     return 1
   fi
-  if [ "$fresh_sn" != "$sn" ]; then
-    log "FAKEDEATH: running sn changed ($sn -> $fresh_sn), abort; fresh workspace gets its own recovery window"
+  if [ "$fresh_sn" != "$sn" ] || [ "$fresh_bid" != "$bid" ]; then
+    log "FAKEDEATH: running sn changed ($sn/$bid -> $fresh_sn/$fresh_bid), abort; fresh workspace gets its own recovery window"
+    echo 0 > "$FAIL_FILE"
+    return 1
+  fi
+  # A registration failure (or a stale registry target) does not imply that
+  # this workspace is dead. Check again after the final, potentially slow list.
+  if probe_url "https://${fresh_bid}-${port}.cnb.run/health"; then
+    log "FAKEDEATH: sn=$sn is healthy, abort without stop"
+    echo 0 > "$FAIL_FILE"
+    return 1
+  fi
+  if ! account_current; then
+    log "FAKEDEATH: account configuration changed or unreadable, abort without stop"
     echo 0 > "$FAIL_FILE"
     return 1
   fi
@@ -295,9 +338,10 @@ poll_recover() {
     if [ -n "$info" ]; then
       local _sn _bid
       read -r _sn _bid <<< "$info"
-      if [ -n "${_bid:-}" ]; then register_upstream "$REG_TOKEN" "$_bid" "$url" "$port" || true; fi
-      sleep 3
-      if probe_url "https://${_bid}-${port}.cnb.run/health"; then return 0; fi
+      if [ -n "${_bid:-}" ] && probe_url "https://${_bid}-${port}.cnb.run/health" &&
+          register_upstream "$REG_TOKEN" "$_bid" "$url" "$port"; then
+        return 0
+      fi
     fi
   done
   return 1
@@ -310,7 +354,7 @@ mark_ok() {
 
 recover_account() {
   local account_id="$1" repo="$2" token="$3" reg_token="$4" port="$5" upstream="$6"
-  local fails run_sn run_bid info rc deadline previous_sn registered
+  local fails run_sn run_bid info rc deadline previous_target registered
   PROBE_CODE="000"
   PROBE_BODY=""
   FAIL_FILE="$STATE_DIR/fail_count.$account_id"
@@ -319,6 +363,7 @@ recover_account() {
   LAST_FAKEDEATH_FILE="$STATE_DIR/last_fakedeath.$account_id"
   STATE_FILE="$STATE_DIR/state.$account_id"
   REG_TOKEN="$reg_token"
+  ACCOUNT_SNAPSHOT="$account_id|$repo|$token|$reg_token|$port|$upstream"
   local reg_url="$EXTERNAL_URL/ops/register"
 
   # A registered upstream is probed directly: that is the exact target the relay
@@ -335,27 +380,29 @@ recover_account() {
 
   fails=$(cat "$FAIL_FILE" 2>/dev/null || echo 0)
   case "$fails" in ''|*[!0-9]*) fails=0 ;; esac
-  fails=$((fails + 1))
-  echo "$fails" > "$FAIL_FILE"
-  log "UNHEALTHY: account=$account_id upstream=${upstream:-none} probe http=$PROBE_CODE body=$(oneline "$PROBE_BODY" 160) fails=$fails"
+  log "UNHEALTHY: account=$account_id upstream=${upstream:-none} probe http=$PROBE_CODE body=$(oneline "$PROBE_BODY" 160)"
 
   list_running_info "$token" "$repo"
   rc=$?
   info="$LIST_INFO"
   run_sn=""
   run_bid=""
+  # A failed list or a transition provides no evidence that the same running
+  # generation is still unhealthy. Only consecutive confirmed failures count.
+  if [ "$rc" -ne 0 ]; then echo 0 > "$FAIL_FILE"; fi
   case "$rc" in
     0)
       read -r run_sn run_bid <<< "$info"
-      log "LIST: account=$account_id newest running sn=$run_sn business_id=$run_bid"
-      previous_sn=$(cat "$FAIL_TARGET_FILE" 2>/dev/null || true)
-      if [ "$previous_sn" != "$run_sn" ]; then
+      previous_target=$(cat "$FAIL_TARGET_FILE" 2>/dev/null || true)
+      if [ "$previous_target" != "$run_sn $run_bid $port" ]; then
         # Failure history belongs to one generation. A newly running workspace
         # must receive a full grace period even when the old generation failed.
-        fails=1
-        echo "$fails" > "$FAIL_FILE"
-        printf '%s\n' "$run_sn" > "$FAIL_TARGET_FILE"
+        fails=0
+        printf '%s %s %s\n' "$run_sn" "$run_bid" "$port" > "$FAIL_TARGET_FILE"
       fi
+      fails=$((fails + 1))
+      echo "$fails" > "$FAIL_FILE"
+      log "LIST: account=$account_id newest running sn=$run_sn business_id=$run_bid fails=$fails"
       ;;
     1)
       log "LIST: account=$account_id no running workspace"
@@ -380,23 +427,25 @@ recover_account() {
     fi
     deadline=$(( $(date +%s) + REGISTER_WAIT ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
-      sleep 5
       if probe_url "https://${run_bid}-${port}.cnb.run/health"; then
-        if [ "$registered" -eq 0 ] && register_upstream "$REG_TOKEN" "$run_bid" "$reg_url" "$port"; then
-          registered=1
-        fi
-        if [ "$registered" -eq 1 ]; then
+        if [ "$registered" -eq 1 ] || register_upstream "$REG_TOKEN" "$run_bid" "$reg_url" "$port"; then
           log "RECOVERED: account=$account_id healthy after re-register (business_id=$run_bid, http=$PROBE_CODE)"
           mark_ok "state=healthy account=$account_id business_id=$run_bid recovery=re-register"
           return 0
         fi
+        # The proxy is healthy. Restarting it cannot repair a registration
+        # error and would interrupt active inference on the workspace.
+        echo 0 > "$FAIL_FILE"
+        log "ERROR: account=$account_id workspace healthy but registration failed; retry next minute"
+        return 1
       fi
+      sleep 5
     done
     log "WARN: account=$account_id still unhealthy ${REGISTER_WAIT}s after re-register (business_id=$run_bid); workspace proxy may be down"
 
     if [ "$fails" -ge "$FAKEDEATH_THRESHOLD" ]; then
       log "FAKEDEATH: account=$account_id escalating (fail_count=$fails >= $FAKEDEATH_THRESHOLD, running sn=$run_sn)"
-      if fake_death "$token" "$repo" "$run_sn"; then
+      if fake_death "$token" "$repo" "$run_sn" "$run_bid" "$port"; then
         if poll_recover "$token" "$repo" "$reg_url" "$port" "$POLL_MAX"; then
           log "RECOVERED: account=$account_id healthy after fake-death restart (http=$PROBE_CODE)"
           mark_ok "state=healthy account=$account_id recovery=fake-death sn=$run_sn"
@@ -425,8 +474,7 @@ recover_account() {
 }
 
 # ---------------------------------------------------------------- main ----
-# All state reads/writes, including healthy resets and failure increments, are
-# serialized. Skipped cron invocations must not count against an active run.
+# All state reads/writes for each account are serialized across cron runs.
 exec 9>"$LOCK" || { log "ERROR: cannot open lock $LOCK"; exit 1; }
 if ! flock -n 9; then
   log "SKIP: another watchdog run holds the lock; leaving it alone"
@@ -446,10 +494,23 @@ if [ -z "$lines" ]; then
   exit 0
 fi
 
+# One long boot must not postpone the other accounts' first health checks.
+# Each worker inherits the flock and owns only its own state files.
 failed=0
+workers=()
+wait_workers() {
+  local pid
+  for pid in "${workers[@]}"; do
+    wait "$pid" || failed=1
+  done
+  workers=()
+}
 while IFS='|' read -r account_id repo token reg_token port upstream; do
   [ -n "${account_id:-}" ] || continue
-  recover_account "$account_id" "$repo" "$token" "${reg_token:-}" "${port:-9002}" "${upstream:-}" || failed=$((failed + 1))
+  recover_account "$account_id" "$repo" "$token" "$reg_token" "$port" "$upstream" &
+  workers+=("$!")
+  if [ "${#workers[@]}" -eq 4 ]; then wait_workers; fi
 done <<< "$lines"
+wait_workers
 
-exit $([ "$failed" -eq 0 ] && echo 0 || echo 1)
+exit "$failed"

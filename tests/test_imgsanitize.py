@@ -85,7 +85,7 @@ def reset_relay_state():
     held reservation or an acquired gate leak into the next one.
     """
     relay._body_buffers = relay._BodyBuffers()
-    relay._prepare_gate = threading.BoundedSemaphore(2)
+    relay._prepare_gate = threading.BoundedSemaphore(relay.CONF['prepare_concurrency'])
     relay._repair_gate = threading.Lock()
     relay._capability.clear()
     relay._live.clear()
@@ -205,6 +205,40 @@ class RelayTests(RelayStateMixin, unittest.TestCase):
                     relay._positive_int_env('CNB_RELAY_LISTEN_PORT', 9004, 65535)
         with mock.patch.dict(os.environ, {'CNB_RELAY_LISTEN_PORT': '9005'}):
             self.assertEqual(relay._positive_int_env('CNB_RELAY_LISTEN_PORT', 9004), 9005)
+
+    def test_prepare_concurrency_limits_only_large_requests(self):
+        with mock.patch.dict(os.environ, {'CNB_RELAY_PREPARE_CONCURRENCY': '1'}):
+            instance = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(instance)
+        self.assertTrue(instance._prepare_gate.acquire(blocking=False))
+        try:
+            body = b'{}'
+            self.assertEqual(instance.prepare_client_body(body, None, 1024), (body, None))
+            with self.assertRaises(instance.BodyBufferBusy):
+                instance.prepare_client_body(b'x' * (instance._NO_PARSE_BYTES + 1), None, 1024)
+        finally:
+            instance._prepare_gate.release()
+
+    def test_json_scratch_is_returned_before_waiting_for_headers(self):
+        for raw in (b'{}', b' ' * 512 + b'{}'):
+            held = []
+
+            def opening(url, data, headers):
+                held.append(relay._body_buffers.used)
+                return response(200)
+
+            reservation = relay._body_buffers.reserve(len(raw))
+            try:
+                with (self.subTest(size=len(raw)), mock.patch.object(relay, '_NO_PARSE_BYTES', 0),
+                      mock.patch.object(relay, 'GATEWAY_BODY_BYTES', image_budget.WIRE_MARGIN_BYTES + 100),
+                      mock.patch.object(relay, 'open_upstream', side_effect=opening)):
+                    prepared_handler()._prepare_response(raw, reservation, 'https://workspace', 1024, {})
+                    # The caller still holds the input, and minification allocates
+                    # a second live buffer only when the original is oversized.
+                    self.assertEqual(held, [len(raw) + (2 if len(raw) > 100 else 0)])
+            finally:
+                reservation.release()
+            self.assertEqual(relay._body_buffers.used, 0)
 
     @staticmethod
     def client_prompt_body():
@@ -496,6 +530,23 @@ class BodyBufferTests(RelayStateMixin, unittest.TestCase):
             held.release()
             self.assertEqual(buffers.used, 0)
 
+    def test_busy_image_processor_sets_retry_after_and_preserves_error_envelope(self):
+        handler = self.handler()
+        handler.path = '/v1/messages'
+        with (registry_upstream('https://workspace'),
+              mock.patch.object(relay, 'body_limit', return_value=1024),
+              mock.patch.object(relay, '_NO_PARSE_BYTES', 0),
+              mock.patch.object(relay, '_prepare_gate', threading.BoundedSemaphore(0)),
+              mock.patch.object(relay, 'open_upstream') as opening):
+            handler.do_POST()
+        opening.assert_not_called()
+        status, payload, _, headers = handler._send.call_args.args
+        self.assertEqual(status, 503)
+        self.assertEqual(headers['Retry-After'], '2')
+        self.assertEqual(json.loads(payload)['type'], 'error')
+        self.assertEqual(json.loads(payload)['error']['type'], 'relay_busy')
+        self.assertEqual(relay._body_buffers.used, 0)
+
     def test_fixed_length_message_post_uses_shared_admission(self):
         buffers = relay._BodyBuffers()
         body = b'{"model":"m","messages":[]}'
@@ -603,6 +654,43 @@ class BodyBufferTests(RelayStateMixin, unittest.TestCase):
         self.assertTrue(relay._repair_gate.acquire(blocking=False))
         relay._repair_gate.release()
         first.close.assert_called_once()
+
+    def test_passthrough_keeps_body_reserved_until_sent_then_releases_before_streaming(self):
+        body = b'{"messages":[]}'
+        for chunked in (False, True):
+            handler = self.handler(body)
+            handler.path = '/v1/messages/count_tokens'
+            if chunked:
+                del handler.headers['Content-Length']
+                handler.headers['Transfer-Encoding'] = 'chunked'
+                handler.rfile = io.BytesIO(b'%x\r\n' % len(body) + body + b'\r\n0\r\n\r\n')
+            held = []
+            def opening(url, data, headers, method):
+                self.assertEqual(data, body)
+                held.append(relay._body_buffers.used)
+                return response(200)
+
+            with (self.subTest(chunked=chunked), registry_upstream('https://workspace'),
+                  mock.patch.object(relay, 'body_limit', return_value=1024),
+                  mock.patch.object(relay, 'open_upstream', side_effect=opening),
+                  mock.patch.object(handler, '_relay', side_effect=lambda resp: held.append(relay._body_buffers.used))):
+                handler.do_POST()
+                self.assertEqual(held, [len(body) * (2 if chunked else 1), 0])
+
+    def test_interrupted_refusal_is_unavailable_and_never_retried(self):
+        for path in ('/v1/messages/count_tokens', '/v1/chat/completions'):
+            handler = self.handler()
+            handler.path = path
+            refusal = response(400)
+            refusal.read.side_effect = http.client.IncompleteRead(b'{"code":11133}', 5)
+            with (self.subTest(path=path), registry_upstream('https://workspace'),
+                  mock.patch.object(relay, 'body_limit', return_value=1024),
+                  mock.patch.object(relay, 'open_upstream', return_value=refusal) as opening):
+                handler.do_POST()
+                self.assertEqual(handler._send.call_args.args[0], 503)
+                self.assertEqual(opening.call_count, 1)
+                refusal.close.assert_called_once()
+                self.assertEqual(relay._body_buffers.used, 0)
 
 
 class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
@@ -859,14 +947,16 @@ class RelayHTTPTests(RelayStateMixin, unittest.TestCase):
             upstream.server_close()
             thread.join()
 
-    def test_wrong_key_remains_401_while_recycle_401_and_redirect_become_503(self):
+    def test_authenticated_client_gets_503_on_workspace_401_or_redirect(self):
         wrong_key = response(401, b'{"error":{"message":"invalid api key","type":"auth_error"}}')
         with (registry_upstream('https://workspace'),
               mock.patch.object(relay, 'body_limit', return_value=1024),
               mock.patch.object(relay, 'open_upstream', return_value=wrong_key) as opening,
               mock.patch.object(relay, 'upstream_alive', return_value=True)):
-            status, _, _ = self.post(b'{}')
-            self.assertEqual(status, 401)
+            status, headers, body = self.post(b'{}')
+            self.assertEqual(status, 503)
+            self.assertEqual(headers['Retry-After'], '10')
+            self.assertIn(b'workspace authentication failed', body)
             self.assertEqual(opening.call_count, 1)
 
         for status_code, alive in ((401, False), (302, False)):
@@ -1161,6 +1251,54 @@ class ImageBudgetTests(RelayStateMixin, unittest.TestCase):
         self.assertIn('undecodable', placeholder)
         self.assertNotIn('image budget', placeholder)
 
+    def test_large_url_decode_uses_bounded_base64_chunks_and_validates_boundaries(self):
+        raw = random.Random(7).randbytes(3 * MIB + 2)
+        prefix = 'data:image/jpeg;base64,'
+        encoded = base64.b64encode(raw).decode('ascii')
+        part = image_budget._ImagePart({}, 1, prefix + encoded)
+        decoder = base64.b64decode
+        sizes = []
+
+        def decode(chunk, **kwargs):
+            sizes.append(len(chunk))
+            return decoder(chunk, **kwargs)
+
+        with mock.patch.object(image_budget.base64, 'b64decode', side_effect=decode):
+            with image_budget._decoded_image(part) as data:
+                self.assertEqual(data.read(), raw)
+        self.assertLessEqual(max(sizes), MIB)
+        # An interior padded group must not be accepted as a separate image.
+        boundary = sizes[0]
+        invalid = encoded[:boundary - 4] + 'AA==' + encoded[boundary:]
+        broken = image_budget._ImagePart({}, 1, prefix + invalid)
+        with self.assertRaises(ValueError):
+            image_budget._decoded_image(broken)
+
+    def test_oversized_request_preserves_signed_remote_urls(self):
+        remote = 'https://example.invalid/image?signature=' + 'x' * 200
+        doc = _doc_with_images(remote, TINY_PNG)
+        limit = image_budget.WIRE_MARGIN_BYTES + len(image_budget.dump(doc)) - 10
+        _, sent, stats = self.reduce(doc, limit)
+        first, last = _parts(json.loads(sent))
+        self.assertEqual(first['image_url']['url'], remote)
+        self.assertEqual(last['type'], 'text')
+        self.assertEqual(stats['removed'], 1)
+
+    def test_unknown_geometry_reencode_that_grows_does_not_cause_extra_omissions(self):
+        url = 'data:image/gif;base64,' + base64.b64encode(b'x' * 80000).decode('ascii')
+        doc = _doc_with_images(TINY_PNG, url)
+        limit = image_budget.WIRE_MARGIN_BYTES + len(image_budget.dump(doc)) - 10
+        with mock.patch.object(image_budget, '_encode_image', return_value=(b'x' * 90000, 'image/jpeg')):
+            _, sent, stats = self.reduce(doc, limit)
+        self.assertEqual(stats, {'images': 2, 'removed': 1, 'compressed': 0})
+        self.assertEqual(_parts(json.loads(sent))[1]['image_url']['url'], url)
+
+    def test_json_string_measurement_handles_controls_and_unicode(self):
+        for value in ('abc+=/', 'abc"def', 'abc\\def', 'a\x00\t\rb', '\u2603', 'a\x7fb'):
+            with self.subTest(value=value):
+                self.assertEqual(image_budget._string_bytes(value, image_budget._stdlib_dump),
+                                 len(image_budget._stdlib_dump(value)) - 2)
+
     def test_remote_image_that_cannot_be_resized_names_the_real_obstacle(self):
         # Remote URL images have no inline bytes: the relay cannot resize or drop
         # them, so "reduce/compress images" would be misleading advice.
@@ -1207,6 +1345,7 @@ class _FakeConnection:
     def __init__(self, response=None, failure=None):
         self.response = response
         self.failure = failure
+        self.sock = mock.Mock()
         self.requests = []
         self.closed = 0
 
@@ -1237,15 +1376,20 @@ class _FakeRawResponse:
     def read(self, amt=None):
         if amt is None:
             payload, self.data = self.data, b''
+            self.length -= len(payload)
             self._closed = True
             return payload
         payload, self.data = self.data[:amt], self.data[amt:]
+        self.length -= len(payload)
         if not self.data:
             self._closed = True
         return payload
 
     def read1(self, amt):
         return self.read(amt)
+
+    def close(self):
+        self._closed = True
 
 
 class UpstreamPoolTests(unittest.TestCase):
@@ -1335,9 +1479,60 @@ class OpenUpstreamTests(unittest.TestCase):
     URL = 'https://sub-9001.cnb.run/v1/chat/completions?stream=1'
     KEY = ('https', 'sub-9001.cnb.run', 443)
 
-    def test_stale_reused_socket_is_retried_exactly_once_on_a_fresh_connection(self):
+    def test_real_keepalive_post_accepted_then_disconnected_is_sent_once(self):
+        received = []
+
+        class Peer(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                data = self.rfile.read(int(self.headers['Content-Length']))
+                received.append((self.client_address, data))
+                if len(received) > 1:
+                    self.close_connection = True  # accepted, no status line
+                    return
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'ok')
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = 'http://127.0.0.1:%d/v1/chat/completions' % server.server_port
         pool = relay._UpstreamPool()
-        stale = _FakeConnection(failure=OSError('peer closed idle socket'))
+        try:
+            with (mock.patch.object(relay, '_pool', pool),
+                  mock.patch.dict(relay.CONF, {'upstream_timeout': 3})):
+                with relay.open_upstream(url, b'first', {}) as resp:
+                    self.assertEqual(resp.read(), b'ok')
+                self.assertEqual(pool.idle_count(), 1)
+                self.assertIsNone(relay.open_upstream(url, b'second', {}))
+                self.assertEqual(pool.idle_count(), 0)
+                self.assertEqual([data for _, data in received], [b'first', b'second'])
+                self.assertEqual(received[0][0], received[1][0])
+        finally:
+            pool.clear()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_oversized_refusal_is_not_read_or_classified(self):
+        refusal = response(400)
+        refusal.length = 65537
+        self.assertIsNone(relay._read_refusal(refusal))
+        refusal.read.assert_not_called()
+        refusal.close.assert_called_once()
+
+    def test_known_closed_idle_socket_is_replaced_before_sending_a_post(self):
+        pool = relay._UpstreamPool()
+        stale = _FakeConnection()
+        stale.sock, peer = socket.socketpair()
+        self.addCleanup(stale.sock.close)
+        peer.close()
         pool.give(self.KEY, stale)
         fresh = _FakeConnection(response=_FakeRawResponse(status=200, payload=b'data: ok\n\n'))
         with (mock.patch.object(relay, '_pool', pool),
@@ -1346,7 +1541,8 @@ class OpenUpstreamTests(unittest.TestCase):
             self.assertIsNotNone(result)
             self.assertEqual(result.status, 200)
             self.assertEqual(new_connection.call_count, 1)
-            self.assertEqual(stale.requests[0][:2], ('POST', '/v1/chat/completions?stream=1'))
+            self.assertEqual(stale.requests, [])
+            self.assertEqual(fresh.requests[0][:2], ('POST', '/v1/chat/completions?stream=1'))
             self.assertEqual(len(fresh.requests), 1)
             self.assertEqual(stale.closed, 1)
             # Reading to EOF hands the fresh connection back to the pool; the
@@ -1357,17 +1553,74 @@ class OpenUpstreamTests(unittest.TestCase):
             result.close()
             self.assertEqual(pool.idle_count(), 1)
 
+    def test_post_is_never_replayed_after_send_or_awaiting_response(self):
+        for phase in ('send', 'receive'):
+            pool = relay._UpstreamPool()
+            conn = _FakeConnection(failure=BrokenPipeError() if phase == 'send' else None)
+            conn.getresponse = mock.Mock(side_effect=http.client.RemoteDisconnected())
+            pool.give(self.KEY, conn)
+            with (self.subTest(phase=phase), mock.patch.object(relay, '_pool', pool),
+                  mock.patch.object(relay, '_idle_disconnected', return_value=False),
+                  mock.patch.object(relay, '_new_connection') as new_connection):
+                self.assertIsNone(relay.open_upstream(self.URL, b'{}', {}))
+                new_connection.assert_not_called()
+                self.assertEqual(len(conn.requests), 1)
+                self.assertEqual(conn.closed, 1)
+
     def test_reused_connection_timeout_does_not_replay_request(self):
         pool = relay._UpstreamPool()
         slow = _FakeConnection(failure=TimeoutError('upstream read timed out'))
         pool.give(self.KEY, slow)
         with (mock.patch.object(relay, '_pool', pool),
+              mock.patch.object(relay, '_idle_disconnected', return_value=False),
               mock.patch.object(relay, '_new_connection') as new_connection):
             result = relay.open_upstream(self.URL, b'{}', {'Content-Type': 'application/json'})
         self.assertIsNone(result)
         self.assertEqual(new_connection.call_count, 0)
         self.assertEqual(len(slow.requests), 1)
         self.assertEqual(slow.closed, 1)
+
+    def test_truncated_content_length_never_reenters_the_pool(self):
+        for streamed in (True, False):
+            raw = _FakeRawResponse(payload=b'partial')
+            raw.length += 10
+            done = mock.Mock()
+            conn = _FakeConnection()
+            resp = relay._PooledResponse(conn, raw, done)
+            with self.subTest(streamed=streamed):
+                if streamed:
+                    self.assertEqual(resp.read1(65536), b'partial')
+                    with self.assertRaises(http.client.IncompleteRead):
+                        resp.read1(65536)
+                else:
+                    with self.assertRaises(http.client.IncompleteRead):
+                        resp.read(65536)
+                resp.close()
+                done.assert_called_once_with(conn, False)
+
+    def test_abandoned_connection_close_response_closes_detached_socket(self):
+        raw = _FakeRawResponse(will_close=True)
+        done = mock.Mock()
+        conn = _FakeConnection()
+        resp = relay._PooledResponse(conn, raw, done)
+        resp.close()
+        self.assertTrue(raw.isclosed())
+        done.assert_called_once_with(conn, False)
+
+    def test_head_204_and_304_have_no_chunk_framing_or_body(self):
+        for method, status in [('HEAD', 200), ('GET', 204), ('GET', 304)]:
+            with self.subTest(method=method, status=status):
+                handler = prepared_handler()
+                handler.command = method
+                handler.send_response = mock.Mock()
+                handler.send_header = mock.Mock()
+                handler.end_headers = mock.Mock()
+                handler.wfile = io.BytesIO()
+                upstream = response(status, b'')
+                handler._relay(upstream)
+                self.assertEqual(handler.wfile.getvalue(), b'')
+                self.assertNotIn(mock.call('Transfer-Encoding', 'chunked'), handler.send_header.call_args_list)
+                upstream.close.assert_called_once()
 
     def test_invalid_request_path_is_rejected_with_400(self):
         for bad_path in ('@attacker.example/v1/models', '//attacker.example/v1/models'):
@@ -1416,6 +1669,32 @@ class OpenUpstreamTests(unittest.TestCase):
 
 
 class AnthropicParityTests(RelayStateMixin, unittest.TestCase):
+    def test_plain_tool_input_does_not_double_the_budget_and_force_image_omission(self):
+        doc = {'messages': [
+            {'role': 'assistant', 'content': [
+                {'type': 'tool_use', 'id': 'u1', 'name': 'write', 'input': {'data': 'x' * 10000}}]},
+            {'role': 'user', 'content': [
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png',
+                                              'data': TINY_PNG.split(',')[1]}}]},
+        ]}
+        body = image_budget.dump(doc)
+        reservation = relay._body_buffers.reserve(len(body))
+        try:
+            sent, stats = image_budget.reduce_images(
+                doc, body, reservation, image_budget.WIRE_MARGIN_BYTES + len(body) + 512, anthropic=True)
+        finally:
+            reservation.release()
+        self.assertIs(sent, body)
+        self.assertEqual(stats['removed'], 0)
+
+    def test_structured_tool_results_reserve_double_escaped_json_bytes(self):
+        value = {'text': '"\\\n' * 5000}
+        doc = {'messages': [{'role': 'user', 'content': [
+            {'type': 'tool_result', 'tool_use_id': 'u1', 'content': value}]}]}
+        nested = image_budget.dump(value)
+        extra = len(image_budget.dump(nested.decode())) - 2 - len(nested)
+        self.assertGreaterEqual(image_budget._anthropic_padding(doc), extra)
+
     def test_anthropic_image_blocks_in_user_and_tool_result_are_compressed(self):
         url, _ = _big_jpeg_url()
         b64 = url.split(',', 1)[1]

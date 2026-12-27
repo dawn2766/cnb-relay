@@ -126,7 +126,7 @@ sudo ./install.sh --domain ai.example.com --email you@example.com
 装代码 → 建注册表 → 按域名渲染 nginx vhost → 申请证书 → 启动并自检。幂等，可重复执行。工作区代理不在默认端口时加 `--port`，已有证书时加 `--skip-tls`。
 
 <details>
-<summary>手动步骤</summary>
+<summary>手动步骤（已备好域名证书）</summary>
 
 ```bash
 sudo install -d /opt/cnb-imgre
@@ -138,7 +138,7 @@ sudo install -m 644 deploy/cnb_pool.py       /opt/cnb-imgre/
 sudo install -m 755 deploy/cnb_accounts.py   /usr/local/bin/
 
 sudo install -d -m 700 /etc/cnb-ai/config
-printf '{\n  "version": 1,\n  "accounts": {}\n}\n' | sudo tee /etc/cnb-ai/config/accounts.json
+sudo sh -c 'umask 077; test -e /etc/cnb-ai/config/accounts.json || echo "{\"version\":1,\"accounts\":{}}" > /etc/cnb-ai/config/accounts.json'
 sudo chmod 600 /etc/cnb-ai/config/accounts.json
 
 sudo install -m 644 deploy/systemd/cnb-imgsanitize.service deploy/systemd/cnb-register.service /etc/systemd/system/
@@ -148,7 +148,6 @@ sudo sed 's/ai\.example\.com/你的域名/g' deploy/nginx/sites-available/ai.exa
   | sudo tee /etc/nginx/sites-available/你的域名
 sudo ln -sfn /etc/nginx/sites-available/你的域名 /etc/nginx/sites-enabled/
 
-sudo certbot --nginx -d 你的域名
 sudo systemctl daemon-reload && sudo systemctl enable --now cnb-register cnb-imgsanitize
 sudo nginx -t && sudo systemctl reload nginx
 ```
@@ -159,16 +158,18 @@ vhost 里四处不能省：`client_max_body_size 0` 与 `proxy_request_buffering
 
 ### 5. 创建账号与打开积分池
 
-每个账号把客户端 Key 与 CNB 个人令牌各写一个 600 文件，再用 `put-account` 写进注册表（会打印该账号的 `reg_token`，抄进它的秘钥仓库）：
+以下命令在 root shell 执行。每个新账号各准备一份客户端 Key、CNB 个人令牌和注册令牌，保存在权限为 600 的文件中。注册服务读取账号注册表，CLI 不会显示令牌内容。
 
 ```bash
-printf '%s' '<客户端 Key，同时是工作区 PROXY_KEY>' | sudo tee /root/.cnb/key.<id> >/dev/null
-printf '%s' '<CNB 个人令牌>'                          | sudo tee /root/.cnb/cnb.<id> >/dev/null
-sudo chmod 600 /root/.cnb/key.<id> /root/.cnb/cnb.<id>
-
-sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json \
-  put-account --id <id> --key-file /root/.cnb/key.<id> --repo <org>/cnb2dsh --port 9002 \
-  --reg-token "$(openssl rand -hex 24)" --cnb-token-file /root/.cnb/cnb.<id>
+umask 077
+id=primary
+test -s /root/.cnb/key.$id || openssl rand -hex 24 | sed 's/^/sk-/' > /root/.cnb/key.$id
+test -s /root/.cnb/reg.$id || openssl rand -hex 24 > /root/.cnb/reg.$id
+# 请先将该账号的 CNB 个人令牌存入 /root/.cnb/cnb.$id
+chmod 600 /root/.cnb/{key,reg,cnb}.$id
+python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json \
+  put-account --id "$id" --key-file /root/.cnb/key.$id --repo 'your-org/cnb2dsh' --port 9002 \
+  --reg-token-file /root/.cnb/reg.$id --cnb-token-file /root/.cnb/cnb.$id
 ```
 
 一键重放（幂等；默认账号清单在脚本的 `CHAIN` 里，可用 `--chain` 覆盖）：`sudo ./deploy/bootstrap-accounts.sh --domain <域名> --chain "primary beta gamma"`。它按 `/root/.cnb/key.<id>`、`/root/.cnb/reg.<id>` 与可选的 `/root/.cnb/repo.<id>`（该账号的工作区仓库 `<org>/cnb2dsh`）逐个 upsert，并在存在 `/root/.cnb/pool.key` 时写入积分池链。
@@ -186,15 +187,12 @@ $C rotate-pool --id beta                                              # 或 --ne
 
 升级已有单账号部署**不必手工迁移**：`cnb-register.py` 启动时会把 `/root/.cnb/register.env` 的 `REG_TOKEN` 与 `/root/.cnb/client-key` 里的客户端 Key 折成 `primary` 账号，老客户端继续可用。
 
-**首次安装不是自动迁移**：`install.sh` 会为第一个账号生成 `/root/.cnb/register.env`，但此时注册表仍为空；只有存在 `/root/.cnb/client-key` 时，`seed_primary()` 才会写入 `primary`。如果先把生成值抄进 secrets 仓库、尚未执行 `put-account`，工作区注册会得到 403。请先按上面的命令创建账号，并把 `put-account` 打印的 `reg_token` 配置到工作区；该值是注册表实际使用的凭据，`register.env` 只用于旧版升级导入。
+新安装时先创建账号，再将 `/root/.cnb/reg.<id>` 中的值写入该账号私密仓库的 `REG_TOKEN`，将 `key.<id>` 中的值写入 `PROXY_KEY`。`register.env` 仅用于迁移已有的旧版账号。
 
-看门狗建议开启：
+安装脚本会更新看门狗并保留已有配置。检查 `/etc/cnb-ai-watchdog.env` 的 `FIXED_URL`，用 `sudo crontab -e` 在缺少以下任务时添加一行，保留其他任务。
 
-```bash
-sudo cp deploy/env/cnb-ai-watchdog.env.example /etc/cnb-ai-watchdog.env
-sudo chmod 600 /etc/cnb-ai-watchdog.env      # 填 FIXED_URL（其余读注册表）
-sudo install -m 755 deploy/cnb-ai-watchdog.sh /usr/local/bin/
-echo '* * * * * /usr/local/bin/cnb-ai-watchdog.sh >/dev/null 2>&1' | sudo crontab -
+```cron
+* * * * * /usr/local/bin/cnb-ai-watchdog.sh >/dev/null 2>&1
 ```
 
 ## 客户端接入
@@ -214,7 +212,7 @@ DSH 的桌面系统提示词会被网关判为「未通过渠道校验」(`400 /
 BASE_URL=https://<域名> PROXY_KEY=<A 账号 Key> OTHER_KEY=<B 账号 Key> ./smoke-test.sh
 ```
 
-依次检查 health → models → 错密钥 401 → **另一账号独立路由** → 补全 → SSE 分块 → Anthropic → 注册端点坏 Token 403，首个失败即定位到具体层。
+依次检查 health → models → 错密钥 401 → **另一账号独立路由** → 补全 → SSE 正文与结束标志 → Anthropic → 注册端点坏 Token 403，首个失败即定位到具体层。
 
 ## 边界与排障
 
@@ -222,9 +220,10 @@ BASE_URL=https://<域名> PROXY_KEY=<A 账号 Key> OTHER_KEY=<B 账号 Key> ./sm
 
 | 现象 | 处理 |
 |---|---|
+| 模型列表 200，补全 400 `MODEL_NOT_AVAILABLE_FOR_SCENE` | CNB 限制了该场景的模型。选择工作区可用的请求 ID（例如 `hy4.1-flash`），不要把响应中的计费标签当作请求名。|
 | 某 Key 突然 401，其它 Key 正常 | 该账号的 Key 与注册表不一致，或注册表被改写。`cnb_accounts.py list` 看账号是否在册 |
 | 某 Key 502/503，其它 Key 正常 | 只影响该账号：工作区在回收/未注册。等 cron（≤5 分钟）或看门狗（≤1 分钟） |
-| 全部 Key 都 401 | 注册表损坏或不可读（root 600 + 路径）；`journalctl -u cnb-imgsanitize` 有 `accounts unusable` |
+| 全部 Key 都 503 且报 registry unavailable | 注册表损坏或不可读（root 600 + 路径）；`journalctl -u cnb-imgsanitize` 有 `accounts unusable` |
 | 系统级 Key 401 / `503` | 注册表里没有 `pool`、Key 与 `pool.key_sha256` 不一致，或池里没有任何账号注册了工作区 |
 | 系统级 Key 一直用同一个账号 | 正常：切号只在**AI credits 用尽**时发生；要手动挪就 `rotate-pool` |
 | 每月 1 号回到链头 | 预期：`epoch` 与当前月份不一致，指针按未设置处理；`show-pool` 会说明记录的月份 |

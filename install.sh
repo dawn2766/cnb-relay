@@ -9,14 +9,14 @@
 #
 # Options:
 #   --domain DOMAIN      your fixed domain (A/AAAA record must already point here)
-#   --email  EMAIL       if given, obtain/renew the certificate with certbot
+#   --email  EMAIL       obtain a missing certificate with certbot
 #   --port   PORT        workspace proxy port (default 9002)
 #   --skip-tls           do not touch certificates (use an existing pair)
 #   --yes                non-interactive; also implied when stdin is not a terminal
 #
 # After a successful run:
 #   1. create one account per CNB account you want to serve (see the summary)
-#   2. fill /etc/cnb-ai-watchdog.env from deploy/env/cnb-ai-watchdog.env.example
+#   2. check /etc/cnb-ai-watchdog.env and schedule the watchdog if desired
 #   3. add each account's REG_TOKEN to its CNB secrets repo and set REGISTER_URL
 # ---------------------------------------------------------------------------
 set -euo pipefail
@@ -76,17 +76,29 @@ fi
 say() { printf '\n== %s\n' "$*"; }
 REG_DIR=/etc/cnb-ai/config
 ACCOUNTS="$REG_DIR/accounts.json"
+CERT=/etc/letsencrypt/live/"$DOMAIN"/fullchain.pem
+CERT_KEY=/etc/letsencrypt/live/"$DOMAIN"/privkey.pem
+NEED_CERT=0
 
 say "1/8 checking prerequisites"
-for bin in nginx python3 curl openssl; do
+for bin in nginx /usr/bin/python3 curl openssl systemctl flock; do
   command -v "$bin" >/dev/null || { echo "missing: $bin" >&2; exit 1; }
 done
+# Check the interpreter used by both units, even if a virtualenv is active.
 # Pillow is required for image reduction; orjson is an optional accelerator.
-# cnb_accounts.py reads the registry for both the relay and the register service.
-python3 - <<'PY' || { echo "Pillow missing: pip3 install pillow (or apt install python3-pil)" >&2; exit 1; }
-import PIL  # noqa: F401
+/usr/bin/python3 - <<'PY' || { echo "Pillow missing for /usr/bin/python3 (apt install python3-pil)" >&2; exit 1; }
+from PIL import Image
 PY
-python3 -c 'import orjson' 2>/dev/null || echo "note: orjson not installed (optional, falls back to json)"
+/usr/bin/python3 -c 'import orjson' 2>/dev/null || echo "note: orjson not installed (optional, falls back to json)"
+if [ -f "$ACCOUNTS" ]; then
+  # Reject an incompatible registry before replacing any installed code.
+  /usr/bin/python3 "$SRC_DIR/deploy/cnb_accounts.py" --path "$ACCOUNTS" list >/dev/null
+fi
+if [ "$SKIP_TLS" -ne 1 ] && { [ ! -s "$CERT" ] || [ ! -s "$CERT_KEY" ]; }; then
+  [ -n "$EMAIL" ] || { echo "missing TLS certificate or key; supply --email to obtain one" >&2; exit 1; }
+  command -v certbot >/dev/null || { echo "missing: certbot" >&2; exit 1; }
+  NEED_CERT=1
+fi
 
 say "2/8 installing relay code to /opt/cnb-imgre"
 install -d -m 755 /opt/cnb-imgre
@@ -115,6 +127,15 @@ fi
 # second copy would shadow the installed module and an upgrade that forgot to
 # refresh it would turn `show-pool` into an AttributeError.
 install -m 755 "$SRC_DIR/deploy/cnb_accounts.py" /usr/local/bin/cnb_accounts.py
+# Existing cron entries execute this path. Refresh it along with the schema
+# reader on every upgrade, preserving the operator's schedule and local config.
+install -m 755 "$SRC_DIR/deploy/cnb-ai-watchdog.sh" /usr/local/bin/cnb-ai-watchdog.sh
+WATCHDOG_ENV=/etc/cnb-ai-watchdog.env
+if [ ! -e "$WATCHDOG_ENV" ]; then
+  (umask 077; sed -e "s#ai\.example\.com#${DOMAIN}#g" \
+    "$SRC_DIR/deploy/env/cnb-ai-watchdog.env.example" > "$WATCHDOG_ENV")
+fi
+chmod 600 "$WATCHDOG_ENV"
 rm -f /usr/local/bin/cnb_pool.py
 # Upgrading from the single-account layout: that copy is no longer the one the
 # unit runs, and a stale second copy only invites editing the wrong file.
@@ -126,10 +147,9 @@ REG_ENV=/root/.cnb/register.env
 if [ ! -f "$REG_ENV" ]; then
   install -d -m 700 /root/.cnb
   NEW_TOKEN="$(openssl rand -hex 24)"
-  umask 077
-  printf 'REG_TOKEN=%s\n' "$NEW_TOKEN" > "$REG_ENV"
+  (umask 077; printf 'REG_TOKEN=%s\n' "$NEW_TOKEN" > "$REG_ENV")
   chmod 600 "$REG_ENV"
-  echo "generated REG_TOKEN for the first account: $NEW_TOKEN"
+  echo "created $REG_ENV for legacy client-key adoption"
 else
   chmod 600 "$REG_ENV"
   echo "kept existing $REG_ENV"
@@ -150,6 +170,7 @@ install -m 644 "$SRC_DIR/deploy/nginx/conf.d/cnb-imgsanitize.conf" /etc/nginx/co
 install -m 644 "$SRC_DIR/deploy/nginx/conf.d/cnb-register-ratelimit.conf" /etc/nginx/conf.d/
 
 VHOST=/etc/nginx/sites-available/"$DOMAIN"
+VHOST_KEEP=0
 if [ -f "$VHOST" ] && [ "$ASSUME_YES" -ne 1 ]; then
   echo "$VHOST already exists; overwrite it? [y/N]"
   # `read` returns non-zero on EOF, which would abort the whole install under -e.
@@ -157,73 +178,73 @@ if [ -f "$VHOST" ] && [ "$ASSUME_YES" -ne 1 ]; then
   read -r answer || true
   case "$answer" in y|Y) ;; *) echo "kept existing vhost"; VHOST_KEEP=1 ;; esac
 fi
-if [ "${VHOST_KEEP:-0}" -ne 1 ]; then
-  install -d -m 755 /etc/nginx/sites-available /etc/nginx/sites-enabled
-  sed -e "s#ai\.example\.com#${DOMAIN}#g" "$SRC_DIR/deploy/nginx/sites-available/ai.example.com" > "$VHOST"
-  chmod 644 "$VHOST"
-  echo "rendered $VHOST"
-fi
-ln -sfn "$VHOST" /etc/nginx/sites-enabled/"$DOMAIN"
+install -d -m 755 /etc/nginx/sites-available /etc/nginx/sites-enabled
+render_vhost() {
+  if [ "$VHOST_KEEP" -ne 1 ]; then
+    sed -e "s#ai\.example\.com#${DOMAIN}#g" "$@" \
+      "$SRC_DIR/deploy/nginx/sites-available/ai.example.com" > "$VHOST"
+    chmod 644 "$VHOST"
+  fi
+  ln -sfn "$VHOST" /etc/nginx/sites-enabled/"$DOMAIN"
+}
 
 say "6/8 checking TLS"
-CERT=/etc/letsencrypt/live/"$DOMAIN"/fullchain.pem
-if [ "$SKIP_TLS" -eq 1 ]; then
-  echo "skipped (--skip-tls): make sure $CERT exists or edit ssl_certificate in $VHOST"
-elif [ -f "$CERT" ]; then
-  echo "certificate present: $CERT"
-elif [ -n "$EMAIL" ]; then
+if [ "$NEED_CERT" -eq 1 ]; then
   echo "obtaining Let's Encrypt certificate for $DOMAIN"
-  # Serve the http-01 challenge from the port-80 vhost we already installed.
-  certbot certonly --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL" || {
-    echo "certbot failed; the vhost points at a certificate that does not exist yet." >&2
-    echo "Fix DNS/TLS, then re-run: certbot certonly --nginx -d $DOMAIN" >&2
-  }
-else
-  echo "no certificate and no --email; nginx -t will fail until $CERT exists" >&2
+  # Only the first (HTTP) server block can load before the first certificate
+  # exists. Keep the same webroot for renewals without certbot editing the vhost.
+  install -d -m 755 /var/www/certbot-temp
+  render_vhost -e '/^}/q'
+  nginx -t
+  systemctl reload nginx 2>/dev/null || systemctl restart nginx
+  certbot certonly --webroot -w /var/www/certbot-temp -d "$DOMAIN" \
+    --non-interactive --agree-tos -m "$EMAIL" --deploy-hook 'systemctl reload nginx'
 fi
+render_vhost
+nginx -t
 
 say "7/8 enabling services"
 systemctl daemon-reload
-systemctl enable cnb-register cnb-imgsanitize >/dev/null 2>&1 || true
+systemctl enable cnb-register cnb-imgsanitize
 systemctl restart cnb-register cnb-imgsanitize
-if nginx -t; then
-  systemctl reload nginx 2>/dev/null || systemctl restart nginx
-else
-  echo "nginx -t FAILED; fix the reported error before traffic reaches the relay" >&2
-  exit 1
-fi
+systemctl reload nginx 2>/dev/null || systemctl restart nginx
 
 say "8/8 local health check"
-sleep 1
-curl -sf --max-time 5 http://127.0.0.1:9004/healthz >/dev/null && echo "relay :9004 responding" || echo "warning: relay :9004 not responding yet"
+curl -fsS --retry 4 --retry-connrefused --retry-delay 1 --max-time 5 \
+  http://127.0.0.1:9004/healthz >/dev/null
+# Unauthenticated register health is forbidden only after the registry loaded.
+register_status=$(curl -sS --retry 4 --retry-connrefused --retry-delay 1 --max-time 5 \
+  -o /dev/null -w '%{http_code}' http://127.0.0.1:9003/healthz)
+[ "$register_status" = 403 ] || { echo "unexpected register health: $register_status" >&2; exit 1; }
 systemctl is-active cnb-register cnb-imgsanitize nginx
 echo
-python3 /usr/local/bin/cnb_accounts.py --path "$ACCOUNTS" list || true
+/usr/bin/python3 /usr/local/bin/cnb_accounts.py --path "$ACCOUNTS" list
 cat <<EOF
 
 ----------------------------------------------------------------
 Installed. Remaining manual steps:
 
-  * Add one account per CNB account. The client key is what callers send and
+  * For each new account, the client key is what callers send and
     also what that account's workspace was started with (PROXY_KEY):
 
-      install -d -m 700 $REG_DIR
-      printf '%s' '<client key>'  > /root/.cnb/key.<id>; chmod 600 /root/.cnb/key.<id>
-      printf '%s' '<CNB personal token>' > /root/.cnb/cnb.<id>; chmod 600 /root/.cnb/cnb.<id>
+      umask 077
+      id=primary
+      test -s /root/.cnb/key.\$id || printf '%s' '<client key>' > /root/.cnb/key.\$id
+      test -s /root/.cnb/cnb.\$id || printf '%s' '<CNB personal token>' > /root/.cnb/cnb.\$id
+      test -s /root/.cnb/reg.\$id || openssl rand -hex 24 > /root/.cnb/reg.\$id
       python3 /usr/local/bin/cnb_accounts.py --path $ACCOUNTS put-account \\
-        --id <id> --key-file /root/.cnb/key.<id> --repo <org>/<repo> \\
-        --port $PORT --reg-token \$(openssl rand -hex 24) \\
-        --cnb-token-file /root/.cnb/cnb.<id>
+        --id "\$id" --key-file /root/.cnb/key.\$id --repo '<org>/<repo>' \\
+        --port $PORT --reg-token-file /root/.cnb/reg.\$id \\
+        --cnb-token-file /root/.cnb/cnb.\$id
       python3 /usr/local/bin/cnb_accounts.py --path $ACCOUNTS list
 
-    Keep each printed reg_token: it goes into that account's private secrets
-    repo, where the workspace reads REG_TOKEN for self-registration.
+    Set REG_TOKEN in the account's private secrets repo to the contents of
+    /root/.cnb/reg.\$id. The CLI does not print credentials.
 
   * Watchdog config (recommended):
-      cp $SRC_DIR/deploy/env/cnb-ai-watchdog.env.example /etc/cnb-ai-watchdog.env
-      edit it (FIXED_URL), chmod 600
-      install -m 755 $SRC_DIR/deploy/cnb-ai-watchdog.sh /usr/local/bin/cnb-ai-watchdog.sh
-      echo '* * * * * /usr/local/bin/cnb-ai-watchdog.sh >/dev/null 2>&1' | crontab -
+      Check FIXED_URL in $WATCHDOG_ENV. The watchdog script is installed.
+      Use root's crontab -e to add this entry only if it is missing:
+      * * * * * /usr/local/bin/cnb-ai-watchdog.sh >/dev/null 2>&1
 
   * CNB side, per account: put that account's REG_TOKEN and the shared
       REGISTER_URL=https://$DOMAIN/ops/register

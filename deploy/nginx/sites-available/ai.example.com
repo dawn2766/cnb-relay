@@ -47,6 +47,11 @@ server {
     location = /ops/register {
         limit_req zone=cnbreg burst=10 nodelay;
         client_max_body_size 8k;
+        # Registration reads a bounded JSON document by Content-Length.
+        # Buffer this small endpoint even when the caller uses chunked HTTP.
+        proxy_request_buffering on;
+        proxy_http_version 1.0;
+        proxy_next_upstream off;
         proxy_pass http://127.0.0.1:9003/register;
     }
 

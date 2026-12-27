@@ -12,6 +12,7 @@ These are the properties that make "one fixed domain, several accounts" safe:
 No network, no credentials: bodies are synthetic and the transport is patched.
 """
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -144,6 +145,14 @@ class AccountRegistryTests(unittest.TestCase):
         cases = {
             'missing accounts': {'version': 1},
             'accounts not a dict': {'version': 1, 'accounts': []},
+            'entry not a dict': {'version': 1, 'accounts': {'a': ['bad']}},
+            'pool not a dict': dict(doc(), pool='bad'),
+            'chain not a list': dict(doc(), pool={'chain': {}}),
+            'version boolean': dict(doc(), version=True),
+            'token field separator': {'version': 1, 'accounts': {
+                'a': dict(doc()['accounts']['alpha'], cnb_token='malformed|token')}},
+            'token line break': {'version': 1, 'accounts': {
+                'a': dict(doc()['accounts']['alpha'], cnb_token='malformed\ntoken')}},
             'wrong version': {'version': 2, 'accounts': doc()['accounts']},
             'bad key digest': {'version': 1, 'accounts': {
                 'a': dict(doc()['accounts']['alpha'], key_sha256='not-a-digest')}},
@@ -163,6 +172,25 @@ class AccountRegistryTests(unittest.TestCase):
         for name, document in cases.items():
             with self.subTest(name=name), self.assertRaises(cnb_accounts.RegistryError):
                 cnb_accounts.validate(document)
+
+    def test_partial_entry_loads_with_safe_defaults_and_no_orphan_pool_key(self):
+        document = {'version': 1, 'accounts': {
+            'alpha': {'key_sha256': cnb_accounts.key_digest(KEY_A)}},
+            'pool': {'chain': [], 'key_sha256': cnb_accounts.key_digest(KEY_B)}}
+        Path(self.path).write_text(json.dumps(document), encoding='utf-8')
+        loaded = cnb_accounts.load(self.path)
+        self.assertEqual(loaded['accounts']['alpha'], cnb_accounts.account_doc('alpha', key=KEY_A))
+        self.assertIsNone(cnb_accounts.account_for_token(loaded, TOKEN_A))
+        self.assertEqual(cnb_accounts.pool_digest(loaded), '')
+
+    def test_atomic_replacement_is_visible_even_with_preserved_mtime_and_size(self):
+        cnb_accounts.dump(self.path, doc())
+        stamp = cnb_accounts.load_stamp(self.path)
+        original = Path(self.path).stat()
+        cnb_accounts.dump(self.path, doc(upstream_a='otherwork-9001.cnb.run'))
+        os.utime(self.path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(Path(self.path).stat().st_size, original.st_size)
+        self.assertNotEqual(cnb_accounts.load_stamp(self.path), stamp)
 
     def test_missing_or_corrupt_file_raises_instead_of_returning_empty(self):
         with self.assertRaises(cnb_accounts.RegistryError):
@@ -263,6 +291,16 @@ cnb_accounts.update_registry(path, lambda doc: cnb_accounts.add_account(
         stored = cnb_accounts.load(self.path)['accounts']
         self.assertEqual(sorted(stored), ['alpha', 'beta'])
 
+    def test_put_account_reads_registration_token_without_command_line_exposure(self):
+        cnb_accounts.dump(self.path, doc())
+        path = Path(self.tmp.name) / 'reg.alpha'
+        path.write_text('z' * 32 + '\n', encoding='utf-8')
+        with mock.patch('sys.stdout', new_callable=io.StringIO) as output:
+            cnb_accounts.main(['--path', self.path, 'put-account', '--id', 'alpha',
+                               '--reg-token-file', str(path)])
+        self.assertEqual(cnb_accounts.load(self.path)['accounts']['alpha']['reg_token'], 'z' * 32)
+        self.assertNotIn('z' * 32, output.getvalue())
+
     def test_put_account_preserves_fields_not_being_changed(self):
         key_file = Path(self.tmp.name) / 'key'
         key_file.write_text(KEY_A, encoding='utf-8')
@@ -355,6 +393,17 @@ class RelayRoutingTests(RegistryFileMixin):
             handler._forward('GET')
         self.assertEqual(captured['headers']['Authorization'], 'Bearer ' + KEY_B)
 
+    def test_workspace_receives_only_the_credential_that_selected_the_route(self):
+        self.write(doc())
+        handler = self.handler(KEY_A)
+        handler.headers.update({'Authorization': 'bearer   ' + KEY_A, 'x-api-key': KEY_B})
+        with mock.patch.object(relay, 'open_upstream', return_value=mock.Mock(status=200)) as opening, \
+                mock.patch.object(relay.Handler, '_handle_response'):
+            handler._post_completions()
+        sent = opening.call_args.args[2]
+        self.assertEqual(sent['Authorization'], 'Bearer ' + KEY_A)
+        self.assertNotIn('x-api-key', sent)
+
     def test_anthropic_x_api_key_selects_the_account_too(self):
         self.write(doc())
         handler = self.handler(None, path='/v1/models', command='GET')
@@ -429,7 +478,8 @@ class RelayRoutingTests(RegistryFileMixin):
         handler = self.handler(KEY_A)
         with mock.patch.object(relay, 'open_upstream') as opening:
             handler._post_completions()
-        self.assertEqual(handler._send.call_args.args[0], 401)
+        self.assertEqual(handler._send.call_args.args[0], 503)
+        self.assertIn(b'registry unavailable', handler._send.call_args.args[1])
         opening.assert_not_called()
 
     def test_unregistered_key_cannot_reach_an_account_that_was_just_added(self):

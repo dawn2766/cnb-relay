@@ -66,7 +66,7 @@ for id in $CHAIN; do
   repo=""
   [ -f "/root/.cnb/repo.$id" ] && repo="$(cat "/root/.cnb/repo.$id")"
   args=(--id "$id" --key-file "/root/.cnb/key.$id" \
-        --reg-token "$(cat "/root/.cnb/reg.$id")" --port "$PORT")
+        --reg-token-file "/root/.cnb/reg.$id" --port "$PORT")
   [ -n "$repo" ] && args+=(--repo "$repo")
   [ -f "/root/.cnb/cnb.$id" ] && args+=(--cnb-token-file "/root/.cnb/cnb.$id")
   python3 "$CLI" --path "$ACCOUNTS" put-account "${args[@]}"

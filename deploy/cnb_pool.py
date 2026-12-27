@@ -72,10 +72,6 @@ _QUOTA_TEXT = re.compile(
     re.IGNORECASE,
 )
 
-# An errcode/code field is only trusted when it carries one of the configured
-# values; the body's own wording is checked independently.
-_CODE_RE = re.compile(rb'"(?:errcode|code)"\s*:\s*"?([A-Za-z0-9_.-]{1,24})"?')
-
 
 def _errcodes():
     raw = os.environ.get('CNB_QUOTA_ERRCODES', '')
@@ -94,7 +90,7 @@ def quota_exhausted(status, payload):
     4xx can be a quota refusal: a 5xx is the platform failing, and switching
     accounts on it would silently move a user's traffic for no reason.
     """
-    if not isinstance(status, int) or not 400 <= status < 500:
+    if status not in (400, 402, 403):
         return False
     if status == 402:
         return True
@@ -102,12 +98,35 @@ def quota_exhausted(status, payload):
         return False
     if not isinstance(payload, (bytes, bytearray)):
         payload = str(payload).encode('utf-8', 'replace')
+    # A refusal may echo a request, tool arguments or a rejected model name.
+    # Inspect only actual error fields. In particular, a model name containing
+    # "insufficient credits" must never move a user's pool cursor.
+    try:
+        doc = json.loads(payload)
+    except (ValueError, RecursionError):
+        text = payload[:8192].decode('utf-8', 'replace').strip()
+        return not text.startswith(('{', '[', '<')) and bool(_QUOTA_TEXT.search(text))
+    if not isinstance(doc, dict):
+        return False
     codes = _errcodes()
-    if codes:
-        for match in _CODE_RE.finditer(payload[:8192]):
-            if match.group(1).decode('ascii', 'replace') in codes:
-                return True
-    return bool(_QUOTA_TEXT.search(payload.decode('utf-8', 'replace')))
+    matched_code = False
+    messages = []
+    for error in (doc, doc.get('error')):
+        if not isinstance(error, dict):
+            continue
+        for key in ('errcode', 'code'):
+            code = str(error.get(key, ''))
+            if code.startswith('MODEL_') or code in ('11128', '11133'):
+                return False
+            if code in codes:
+                matched_code = True
+        for key in ('message', 'msg', 'errmsg'):
+            value = error.get(key)
+            if isinstance(value, str):
+                if value.lstrip().startswith('[MODEL_'):
+                    return False
+                messages.append(value[:8192])
+    return matched_code or any(_QUOTA_TEXT.search(value) for value in messages)
 
 
 def rotation(chain, start):
@@ -183,12 +202,12 @@ def load_state(path=DEFAULT_STATE_PATH, now=None):
 
 
 def state_stamp(path=DEFAULT_STATE_PATH):
-    """(mtime_ns, size) fingerprint, so a hot path can skip re-reading."""
+    """Track same-size atomic replacements even when mtime is preserved."""
     try:
         stat = os.stat(path)
     except OSError:
         return None
-    return (stat.st_mtime_ns, stat.st_size)
+    return (stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
 
 
 def state_epoch(path=DEFAULT_STATE_PATH):

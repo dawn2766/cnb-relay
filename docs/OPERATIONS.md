@@ -18,7 +18,7 @@ curl -s -o /dev/null -w 'unknown-key: %{http_code}\n' "$D/v1/models" -H 'Authori
 
 | 结果 | 结论 | 去查 |
 |---|---|---|
-| 全部 Key `401` | 中继读不到注册表，或注册表损坏 | 「注册表」一节 |
+| 全部 Key `503`，报 registry unavailable | 中继读不到注册表，或注册表损坏 | 「注册表」一节 |
 | 某个 Key `401`，其它 `200` | 该 Key 不在注册表，或与工作区不一致 | 「单账号 401」一节 |
 | 某个 Key `502/503`，其它 `200` | 只有该账号的工作区不可用 | 「单账号不可用」一节 |
 | 全部 `502/503` | 中继进程或 nginx 挂了 | 「整层」一节 |
@@ -33,6 +33,8 @@ curl -s -o /dev/null -w 'unknown-key: %{http_code}\n' "$D/v1/models" -H 'Authori
 | `cnb-ai-watchdog.sh` | 固定域名（一次）+ 每个账号已注册的 upstream | 8–10s | 200 + JSON `status=="ok"` |
 | `imgsanitize.py` | 每个账号当前的 upstream `/health` | 2s | 200 + `status=="ok"`，顺带记 `max_body_bytes` |
 | 你的 curl | `https://<域名>/healthz`（中继自身） | — | HTTP 200 |
+
+看门狗每批最多并行处理四个账号。连续失败只计入同一 `sn business_id port`（`fail_target.<id>`）。若注册时目标已变化，`/ops/register` 可返回 409。先复核新代际，再决定是否重试。健康的工作区不会因单独的注册失败被停止。
 
 ## 体检
 
@@ -55,7 +57,7 @@ sudo systemctl is-active nginx cnb-register cnb-imgsanitize
 
 ## 注册表
 
-`/etc/cnb-ai/config/accounts.json` 是唯一事实源；中继按 mtime 热加载。
+`/etc/cnb-ai/config/accounts.json` 是唯一事实源；中继按文件标识和修改时间热加载。
 
 | 检查 | 命令 / 期望 |
 |---|---|
@@ -141,7 +143,9 @@ curl -sS "https://<该账号当前 business_id>-<注册表 port>.cnb.run/v1/mode
 | `413` HTML | 有别的 nginx 层加了 `client_max_body_size`（本仓库 vhost 为 `0`） | 找出并去掉那一层的上限 |
 | `413` `remote URL images cannot be resized` | 请求里是远端 URL 图片，中继不能下载/压缩 | 改用内联 base64 附件，或缩短会话历史 |
 | `413` `limit 10.00MB` | 网关硬上限 | 减少图片、压缩会话历史 |
-| `403` `MODEL_NOT_IN_LIST` | 该模型对**这个账号**不可用 | `/v1/models` 不是权限校验，换模型或确认该账号权限 |
+| `400` `MODEL_NOT_AVAILABLE_FOR_SCENE`、`MODEL_NOT_AVAILABLE_FOR_ORG` 或 `MODEL_NOT_IN_LIST` | 工作区已通过鉴权，CNB 拒绝了该模型。旧版工作区直接返回 403，部分客户端会提示 Key 无效 | 重新读取 `/v1/models` 后选择可用模型。2026-12-27 实测 `hy4.1-flash` 可请求，回显名 `hy4.1-flash-free` 不可请求。明确拒绝的条目隐藏 5 分钟，显式调用成功后立即恢复 |
+| `503` workspace authentication failed | 中继接受客户端 Key，工作区拒绝第二跳凭据 | 核对当前代际、该账号的 Key 文件及私密仓库中的 PROXY_KEY |
+| `402` EXCEEDING_LIMIT | 账号积分耗尽 | 账号 Key 原样返回，池 Key 自动尝试下一成员 |
 | `503` `relay_busy` | 中继内存或图片处理并发打满（全域名共享） | 降低并发，或调大 `CNB_RELAY_BODY_BUFFER_BYTES` |
 | `429` 补全 | 该账号上游限流 | 换账号（换 Key）或等待 |
 
@@ -167,7 +171,7 @@ curl -sN https://<域名>/v1/chat/completions -H "Authorization: Bearer $K" \
 |---|---|
 | 新部署的中继有问题 | `systemctl stop cnb-imgsanitize`；此时所有 Key 都不通，恢复旧版本后 `systemctl start` |
 | 怀疑某账号 `PROXY_KEY` 泄露 | 按 DEPLOYMENT §7 **只轮换该账号**，其它账号不受影响 |
-| 怀疑某账号 `REG_TOKEN` 泄露 | 给该账号 `--reg-token <新值>` 并重启 `cnb-register`；核对该账号 upstream 是否为自家工作区 |
+| 怀疑某账号 `REG_TOKEN` 泄露 | 给该账号 `--reg-token-file /root/.cnb/reg.<id>` ，注册表会热加载；核对该账号 upstream 是否为自家工作区 |
 | 注册表被改坏 | 用 `/root/.cnb/key.<id>` + `put-account` 重建该账号；中继会热加载 |
 | 完全重建 | 重新执行 `sudo ./install.sh --domain <域名> --yes`（幂等，注册表保留） |
 

@@ -18,12 +18,14 @@
 #
 # Create the file with the helper rather than by hand:
 #
+#   umask 077
+#   test -s /root/.cnb/reg.primary || openssl rand -hex 24 > /root/.cnb/reg.primary
 #   printf '%s' '<client key>'          > /root/.cnb/key.primary
 #   printf '%s' '<CNB personal token>'  > /root/.cnb/cnb.primary
 #   chmod 600 /root/.cnb/key.primary /root/.cnb/cnb.primary
 #   python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json \
 #     put-account --id primary --key-file /root/.cnb/key.primary \
-#     --repo <org>/<repo> --port 9002 --reg-token "$(openssl rand -hex 24)" \
+#     --repo <org>/<repo> --port 9002 --reg-token-file /root/.cnb/reg.primary \
 #     --cnb-token-file /root/.cnb/cnb.primary
 #
 # Shape of the live file:

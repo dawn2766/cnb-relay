@@ -52,7 +52,7 @@
 3. **一个账号的重注册只能推动自己的上游**，`reg_token` 账号间唯一。
 
 > 因此 `proxy.yml` 里的 `PROXY_KEY` 与注册表里该账号的 Key 摘要**必须是同一把 Key**。
-> 写错了的表现是：该 Key 在中继层就 401，或工作区回 401 `invalid api key`。
+> 写错了的表现是：该 Key 在中继层就 401，或工作区直连回 401，中继返回 503。
 
 积分池在此之上再加一条：`pool.key_sha256` **不能与任何账号的 `key_sha256` 相同**
 （`set_pool` 会拒绝），否则同一个 Key 会有两种路由含义。
@@ -167,7 +167,7 @@ sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.j
 ```bash
 sudo python3 /usr/local/bin/cnb_accounts.py --path /etc/cnb-ai/config/accounts.json \
   put-account --id primary --key-file /root/.cnb/key.primary \
-  --repo <org>/cnb2dsh --port 9002 --reg-token "$(cat /root/.cnb/reg.primary)" \
+  --repo <org>/cnb2dsh --port 9002 --reg-token-file /root/.cnb/reg.primary \
   --cnb-token-file /root/.cnb/cnb.primary --upstream ffffffffffff-9002.cnb.run
 watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models -H 'Authorization: Bearer $A'"
 ```
@@ -186,10 +186,10 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 顺序错了会出现“一把钥还活着、另一把已经死了”的中间态。**只影响被轮换的账号**，
 其它账号的 Key 全程不需要动。按这个顺序：
 
-1. **生成**：`openssl rand -hex 24`（`PROXY_KEY` 前面加 `sk-`）。首次安装时，`install.sh` 生成的 `register.env` 不会自动成为注册表账号；必须先执行 `put-account`，并把命令打印的 `reg_token` 配置到工作区，否则注册会返回 403。`register.env` 只用于旧版升级导入。
+1. **生成**：`openssl rand -hex 24`（`PROXY_KEY` 前面加 `sk-`）。首次安装时，`install.sh` 生成的 `register.env` 不会自动成为注册表账号；必须先执行 `put-account`，并将 `/root/.cnb/reg.<id>` 中的值配置到工作区，否则注册会返回 403。`register.env` 只用于旧版升级导入。
 2. **私密仓库先改** `proxy.yml`。
 3. **注册表**：`put-account --id <账号> --key-file <新 key 文件>`；
-   轮换 `REG_TOKEN` 时同时给 `--reg-token <新值>`。注册服务每次请求都重读注册表，
+   轮换 `REG_TOKEN` 时同时给 `--reg-token-file /root/.cnb/reg.<id>`。注册服务每次请求都重读注册表，
    **不需要重启**；用新 token 注册当前健康 URI，确认 `200` 后再继续。
 4. **工作区切换**：不要 `pkill` 或停止仍在服务流量的进程。用旧进程环境启动新代际，
    新端口与新目录并存，直接验证新 Key 后再注册新 URI：
@@ -229,6 +229,7 @@ watch -n 15 "curl -s -o /dev/null -w '%{http_code}\n' https://<域名>/v1/models
 | `CNB_POOL_STATE_FILE` | `/etc/cnb-ai/config/pool-state.json` | 中继 | 积分池指针（systemd 已固定） |
 | `CNB_POOL_HOME` | `/opt/cnb-imgre` | CLI | `cnb_pool.py` 所在目录（非标准安装布局才需要） |
 | `CNB_QUOTA_ERRCODES` | 空（内置 `402`） | `cnb_pool.py` | 追加「额度用尽」的 errcode，逗号分隔 |
+| `CNB_RELAY_PREPARE_CONCURRENCY` | `2` | imgsanitize.py | 同时解析大型请求、处理图像的上限，低内存主机可设 1。超出时返回 503 和 Retry-After |
 | `CNB_RELAY_BODY_BUFFER_BYTES` | `536870912` | imgsanitize.py | 中继共享原始请求体预算 |
 | `CNB_RELAY_LISTEN_PORT` | `9004` | imgsanitize.py | 中继监听端口；蓝绿更新时可让新旧实例并存，nginx 仍指向所选端口 |
 | `REGISTER_ENV_FILE` | `/root/.cnb/register.env` | cnb-register.py | 仅升级时导入 `primary` 用 |

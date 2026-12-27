@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -132,6 +133,9 @@ class DeploymentConfigTests(unittest.TestCase):
         block = balanced_block(self.server, REGISTER)
         self.assertIn('limit_req zone=cnbreg', block)
         self.assertIn('client_max_body_size 8k;', block)
+        self.assertIn('proxy_request_buffering on;', block)
+        self.assertIn('proxy_http_version 1.0;', block)
+        self.assertIn('proxy_next_upstream off;', block)
         self.assertIn('proxy_pass http://127.0.0.1:9003/register;', block)
 
     def test_tls_and_acme_are_still_wired(self):
@@ -219,6 +223,57 @@ class InstallerInputTests(unittest.TestCase):
                 self.assertIn(b'VALIDATION_OK', result.stdout)
                 self.assertNotIn('--domain must be', stderr)
                 self.assertNotIn('--port must be', stderr)
+
+    def test_first_certificate_bootstraps_http_before_rendering_tls(self):
+        source = (REPO / 'install.sh').read_text(encoding='utf-8')
+        tls = source[source.index('render_vhost() {'):source.index('say "7/8 enabling services"')]
+        # Only sed writes, into our private temp file. Never invoke real services.
+        harness = '''
+set -euo pipefail
+DOMAIN=relay.invalid
+EMAIL=admin@relay.invalid
+NEED_CERT=1
+VHOST_KEEP=0
+SRC_DIR="$1"
+VHOST="$2"
+install() { :; }
+chmod() { :; }
+ln() { :; }
+systemctl() { :; }
+say() { :; }
+nginx() {
+  grep -q "server_name relay.invalid;" "$VHOST"
+  grep -q "/.well-known/acme-challenge/" "$VHOST"
+  if grep -q "ssl_certificate " "$VHOST"; then echo TLS; else echo HTTP; fi
+}
+certbot() { echo "CERTBOT $*"; }
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [self.bash, '-c', harness + tls, 'installer-test', REPO.as_posix(),
+                 (Path(tmp) / 'vhost').as_posix()],
+                capture_output=True, text=True, check=False, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r'HTTP\nCERTBOT certonly --webroot [^\n]+\nTLS\n')
+        self.assertLess(source.rindex('nginx -t\n', 0, source.index('systemctl daemon-reload')),
+                        source.index('systemctl restart cnb-register'))
+
+    def test_watchdog_upgrade_keeps_config_and_unrelated_cron_entries(self):
+        source = (REPO / 'install.sh').read_text(encoding='utf-8')
+        self.assertIn('install -m 755 "$SRC_DIR/deploy/cnb-ai-watchdog.sh" '
+                      '/usr/local/bin/cnb-ai-watchdog.sh', source)
+        self.assertNotIn('| crontab -', source)
+        self.assertNotIn('echo "generated REG_TOKEN', source)
+        snippet = source[source.index('if [ ! -e "$WATCHDOG_ENV" ]'):source.index('rm -f /usr/local/bin/cnb_pool.py')]
+        harness = 'set -euo pipefail\nSRC_DIR="$1"\nWATCHDOG_ENV="$2"\nDOMAIN="$3"\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'watchdog.env'
+            for domain in ('relay.invalid', 'upgraded.invalid'):
+                result = subprocess.run(
+                    [self.bash, '-c', harness + snippet, 'installer-test', REPO.as_posix(),
+                     path.as_posix(), domain], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('FIXED_URL=https://relay.invalid/healthz', path.read_text(encoding='utf-8'))
 
 
 class BootstrapScriptTests(unittest.TestCase):

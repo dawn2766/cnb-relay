@@ -118,7 +118,8 @@ def account_doc(account_id, key=None, key_sha256=None, reg_token='', upstream=''
     digest = key_sha256 if key is None else key_digest(key)
     if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
         raise RegistryError('%s: key digest must be 64 lowercase hex characters' % where)
-    if reg_token and not (isinstance(reg_token, str) and _TOKEN_RE.fullmatch(reg_token)):
+    reg_token = _optional_str(reg_token, where + ' reg_token')
+    if reg_token and not _TOKEN_RE.fullmatch(reg_token):
         raise RegistryError('%s: reg_token must be 16..128 of [A-Za-z0-9_-]' % where)
     upstream = _optional_str(upstream, where + ' upstream')
     if upstream and not _UPSTREAM_RE.fullmatch(upstream):
@@ -130,6 +131,8 @@ def account_doc(account_id, key=None, key_sha256=None, reg_token='', upstream=''
     if repo and not re.fullmatch(r'[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+', repo):
         raise RegistryError('%s: repo must look like "<org>/<repo>"' % where)
     cnb_token = _optional_str(cnb_token, where + ' cnb_token')
+    if any(c in cnb_token for c in ('\r', '\n', '\0', '|')):
+        raise RegistryError('%s: cnb_token contains a line or field delimiter' % where)
     entry = {'key_sha256': digest, 'reg_token': reg_token, 'upstream': upstream,
              'port': port, 'repo': repo, 'cnb_token': cnb_token}
     return entry
@@ -143,14 +146,14 @@ def pool_doc(key=None, key_sha256=None, chain=()):
     """
     digest = key_sha256 if key is None else (key_digest(key) if key else '')
     digest = digest or ''
+    if not isinstance(chain, (list, tuple)):
+        raise RegistryError('pool: chain must be a list of account ids')
     if not chain:
         # No members means no pool: keeping the key would publish a credential
         # whose only possible answer is 503.
         return None
     if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
         raise RegistryError('pool: key digest must be 64 lowercase hex characters')
-    if not isinstance(chain, (list, tuple)):
-        raise RegistryError('pool: chain must be a list of account ids')
     if len(chain) > MAX_CHAIN:
         raise RegistryError('pool: chain holds at most %d accounts' % MAX_CHAIN)
     seen = set()
@@ -165,7 +168,7 @@ def pool_doc(key=None, key_sha256=None, chain=()):
 
 
 def validate(doc):
-    """Validate a whole document and return it unchanged.
+    """Validate a whole document, filling the same defaults as account_doc.
 
     An empty ``accounts`` map is valid: it is the bootstrap state, and every
     component fails closed on it (the relay rejects all keys, the watchdog
@@ -178,22 +181,26 @@ def validate(doc):
     """
     if not isinstance(doc, dict):
         raise RegistryError('registry root must be an object')
-    if doc.get('version') != VERSION:
+    if type(doc.get('version')) is not int or doc['version'] != VERSION:
         raise RegistryError('registry version must be %d, got %r' % (VERSION, doc.get('version')))
     accounts = doc.get('accounts')
     if not isinstance(accounts, dict):
         raise RegistryError('registry must carry an "accounts" object')
     seen_token = {}
     seen_key = {}
+    normalized = {}
     for account_id, entry in accounts.items():
         _account_id(account_id, 'registry')
+        if not isinstance(entry, dict):
+            raise RegistryError('account %r must be an object' % account_id)
         _account = account_doc(account_id,
-                               key_sha256=(entry or {}).get('key_sha256'),
-                               reg_token=(entry or {}).get('reg_token', ''),
-                               upstream=(entry or {}).get('upstream', ''),
-                               port=(entry or {}).get('port', 9001),
-                               repo=(entry or {}).get('repo', ''),
-                               cnb_token=(entry or {}).get('cnb_token', ''))
+                               key_sha256=entry.get('key_sha256'),
+                               reg_token=entry.get('reg_token', ''),
+                               upstream=entry.get('upstream', ''),
+                               port=entry.get('port', 9001),
+                               repo=entry.get('repo', ''),
+                               cnb_token=entry.get('cnb_token', ''))
+        normalized[account_id] = dict(entry, **_account)
         token = _account['reg_token']
         if token:
             if token in seen_token:
@@ -210,10 +217,16 @@ def validate(doc):
                                     % (seen_key[digest], account_id))
             seen_key[digest] = account_id
     pool = doc.get('pool')
+    result = dict(doc, accounts=normalized)
     if pool is not None:
-        checked = pool_doc(key_sha256=(pool or {}).get('key_sha256', ''),
-                           chain=(pool or {}).get('chain') or ())
-        if checked is not None:
+        if not isinstance(pool, dict):
+            raise RegistryError('pool must be an object')
+        checked = pool_doc(key_sha256=pool.get('key_sha256', ''),
+                           chain=pool.get('chain', ()))
+        if checked is None:
+            # An empty pool must not keep publishing its old system key.
+            result.pop('pool')
+        else:
             if checked['chain'] and not accounts:
                 raise RegistryError('pool: chain cannot be non-empty while there are no accounts')
             missing = [member for member in checked['chain'] if member not in accounts]
@@ -225,7 +238,8 @@ def validate(doc):
             if checked['key_sha256'] in seen_key:
                 raise RegistryError('pool: the system key is also the key of account %r'
                                     % seen_key[checked['key_sha256']])
-    return doc
+            result['pool'] = dict(pool, **checked)
+    return result
 
 
 def load(path=DEFAULT_PATH):
@@ -235,23 +249,23 @@ def load(path=DEFAULT_PATH):
             doc = json.load(handle)
     except OSError as exc:
         raise RegistryError('cannot read %s: %s' % (path, exc.strerror or exc))
-    except (ValueError, UnicodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise RegistryError('%s is not valid JSON: %s' % (path, exc))
     return validate(doc)
 
 
 def load_stamp(path=DEFAULT_PATH):
-    """(mtime_ns, size) fingerprint used to skip re-parsing an unchanged file."""
+    """Observe atomic replacements even when size and mtime are preserved."""
     try:
         stat = os.stat(path)
     except OSError:
         return None
-    return (stat.st_mtime_ns, stat.st_size)
+    return (stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
 
 
 def dump(path, doc):
     """Validate then replace `path` atomically with mode 0600."""
-    validate(doc)
+    doc = validate(doc)
     payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -391,10 +405,11 @@ def account_for_token(doc, token):
     if not token:
         return None
     found = None
+    supplied = key_digest(token)
     for candidate, account_id in index_by_token(doc).items():
         # hmac.compare_digest needs equal byte lengths; a digest of both sides keeps
         # the comparison length-independent and constant-time.
-        if hmac.compare_digest(key_digest(candidate), key_digest(token)):
+        if hmac.compare_digest(key_digest(candidate), supplied):
             found = account_id
     return found
 
@@ -438,6 +453,8 @@ def _read_secret(path, flag):
 
 def _put_account(args):
     key = _read_secret(args.key_file, '--key-file') if args.key_file else None
+    reg_token = (_read_secret(args.reg_token_file, '--reg-token-file')
+                 if args.reg_token_file else args.reg_token)
     cnb_token = (_read_secret(args.cnb_token_file, '--cnb-token-file')
                  if args.cnb_token_file else None)
 
@@ -452,7 +469,7 @@ def _put_account(args):
             args.id,
             key=key,
             key_sha256=current.get('key_sha256') if key is None else None,
-            reg_token=(args.reg_token if args.reg_token is not None
+            reg_token=(reg_token if reg_token is not None
                        else current.get('reg_token', '')),
             upstream=upstream,
             port=args.port if args.port is not None else current.get('port', 9001),
@@ -652,7 +669,9 @@ def main(argv=None):
     put = sub.add_parser('put-account', help='create or update one account')
     put.add_argument('--id', required=True, help='account id, e.g. primary')
     put.add_argument('--key-file', help='file holding the client key (plaintext is never stored)')
-    put.add_argument('--reg-token', help='relay registration secret; keep the current one if omitted')
+    registration = put.add_mutually_exclusive_group()
+    registration.add_argument('--reg-token', help='relay registration secret; prefer --reg-token-file')
+    registration.add_argument('--reg-token-file', help='file holding the registration secret')
     put.add_argument('--upstream', help='workspace subdomain to point at')
     put.add_argument('--clear-upstream', action='store_true', help='forget the current upstream')
     put.add_argument('--port', type=int, help='workspace proxy port (default 9001)')
