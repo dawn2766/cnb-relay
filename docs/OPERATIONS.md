@@ -34,7 +34,7 @@ curl -s -o /dev/null -w 'unknown-key: %{http_code}\n' "$D/v1/models" -H 'Authori
 | `imgsanitize.py` | 每个账号当前的 upstream `/health` | 2s | 200 + `status=="ok"`，顺带记 `max_body_bytes` |
 | 你的 curl | `https://<域名>/healthz`（中继自身） | — | HTTP 200 |
 
-看门狗每批最多并行处理四个账号。连续失败只计入同一 `sn business_id port`（`fail_target.<id>`）。若注册时目标已变化，`/ops/register` 可返回 409。先复核新代际，再决定是否重试。健康的工作区不会因单独的注册失败被停止。
+看门狗每批最多并行处理四个账号。连续失败只计入同一 `sn business_id port`（`failure_target.<id>`）。若注册时目标已变化，`/ops/register` 可返回 409。先复核新代际，再决定是否重试。健康的工作区不会因单独的注册失败被停止。
 
 ## 体检
 
@@ -159,6 +159,10 @@ curl -sN https://<域名>/v1/chat/completions -H "Authorization: Bearer $K" \
 ```
 
 只有 1 块 → 某处开了缓冲；直接超时 → `proxy_read_timeout` 太小（当前 3600s）。
+
+仅靠块数无法确定请求是否成功。可用 `smoke-test.sh` 核对正文、结束原因、`[DONE]` 和流内错误。
+日志中的 `phase=downstream_write error=BrokenPipeError` 表示下游已关连接，要对照客户端的完成或取消时间。
+若客户端已收到完整答案，勿自动重放请求。`phase=upstream_read` 则应检查工作区和上游连接。
 
 ## 主动验证自愈
 
